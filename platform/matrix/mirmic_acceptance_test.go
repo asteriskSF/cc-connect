@@ -125,11 +125,11 @@ func TestAccC3AddressedByMentionsMetadata(t *testing.T) {
 
 func TestAccC3AddressedByTypedName(t *testing.T) {
 	_, p, rec := setup(t, nil)
-	deliver(p, textEvent(roomMeet, accOperator, "@scout can you check the build"))
-	deliver(p, textEvent(roomMeet, accOperator, "@scout-2 this one is not for you"))
+	deliver(p, textEvent(roomMeet, accOperator, "@alpha can you check the build"))
+	deliver(p, textEvent(roomMeet, accOperator, "@alpha-2 this one is not for you"))
 	got := rec.all()
 	if len(got) != 1 {
-		t.Fatalf("want exactly the whole-word @scout message dispatched, got %d", len(got))
+		t.Fatalf("want exactly the whole-word @alpha message dispatched, got %d", len(got))
 	}
 	if !strings.Contains(got[0].Content, "check the build") {
 		t.Errorf("dispatched the wrong message: %q", got[0].Content)
@@ -378,12 +378,12 @@ func TestAccC8ForkRunsForkCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, p, rec := setup(t, map[string]any{"require_member": string(accOperator), "fork_command": script})
-	deliver(p, textEvent(roomDM, accOperator, "/fork scout2 shared"))
+	deliver(p, textEvent(roomDM, accOperator, "/fork alpha2 shared"))
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if b, err := os.ReadFile(out); err == nil {
-			if got := strings.TrimSpace(string(b)); got != "scout2 shared" {
-				t.Errorf("fork_command args = %q, want %q", got, "scout2 shared")
+			if got := strings.TrimSpace(string(b)); got != "alpha2 shared" {
+				t.Errorf("fork_command args = %q, want %q", got, "alpha2 shared")
 			}
 			for _, m := range rec.all() {
 				if strings.Contains(m.Content, "/fork") {
@@ -399,17 +399,17 @@ func TestAccC8ForkRunsForkCommand(t *testing.T) {
 
 func TestAccC8RenameSetsDisplayNameAndTellsAgent(t *testing.T) {
 	hs, p, rec := setup(t, map[string]any{"require_member": string(accOperator)})
-	deliver(p, textEvent(roomDM, accOperator, "/rename scouty"))
+	deliver(p, textEvent(roomDM, accOperator, "/rename alphy"))
 	time.Sleep(200 * time.Millisecond)
 	hs.mu.Lock()
 	name := hs.profile[string(accSelf)]
 	hs.mu.Unlock()
-	if name != "scouty" {
-		t.Errorf("want the display name set to scouty, got %q", name)
+	if name != "alphy" {
+		t.Errorf("want the display name set to alphy, got %q", name)
 	}
 	renamedRoom := false
 	for _, s := range hs.stateEvents() {
-		if s.Room == roomDM && s.Type == "m.room.name" && strings.Contains(s.Content["name"].(string), "scouty") {
+		if s.Room == roomDM && s.Type == "m.room.name" && strings.Contains(s.Content["name"].(string), "alphy") {
 			renamedRoom = true
 		}
 	}
@@ -418,7 +418,7 @@ func TestAccC8RenameSetsDisplayNameAndTellsAgent(t *testing.T) {
 	}
 	told := false
 	for _, m := range rec.all() {
-		if strings.Contains(m.Content, "scouty") && !strings.HasPrefix(strings.TrimSpace(m.Content), "/rename") {
+		if strings.Contains(m.Content, "alphy") && !strings.HasPrefix(strings.TrimSpace(m.Content), "/rename") {
 			told = true
 		}
 	}
@@ -457,6 +457,23 @@ func waitFor(rec *recorder, n int, d time.Duration) []*core.Message {
 		time.Sleep(25 * time.Millisecond)
 	}
 	return rec.all()
+}
+
+// waitSyncs waits until hs has answered n more sync requests than when it was called.
+func waitSyncs(hs *fakeHS, n int, d time.Duration) {
+	hs.mu.Lock()
+	target := hs.syncSeen + n
+	hs.mu.Unlock()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		hs.mu.Lock()
+		seen := hs.syncSeen
+		hs.mu.Unlock()
+		if seen >= target {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // pushMessage stores a message event on hs (fetchable by id) and queues it in the next sync.
@@ -540,6 +557,7 @@ func TestAccC11VanishedEventDoesNotBlockStart(t *testing.T) {
 	hs.mu.Unlock()
 
 	_, rec2 := startWith(t, hs, dataDir)
+	waitSyncs(hs, 2, 5*time.Second) // past the new bridge's first sync, so the message is live, not backlog
 	pushMessage(hs, roomDM, accOperator, "a new message")
 	after := waitFor(rec2, 1, 5*time.Second)
 	if len(after) != 1 || !strings.Contains(after[0].Content, "a new message") {

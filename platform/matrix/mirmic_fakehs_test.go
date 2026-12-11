@@ -24,7 +24,7 @@ import (
 
 const (
 	accOperator = id.UserID("@operator:example.org")
-	accSelf     = id.UserID("@scout:example.org")
+	accSelf     = id.UserID("@alpha:example.org")
 	accOther    = id.UserID("@pm:example.org")
 	accStranger = id.UserID("@stranger:example.org")
 )
