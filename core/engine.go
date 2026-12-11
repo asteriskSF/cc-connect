@@ -572,6 +572,10 @@ type queuedMessage struct {
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
 	agentSession AgentSession
+	// resultReplyCtx is the reply context of the last turn whose final
+	// result was read. A prompt suggestion follows its turn's result, and by
+	// the time it is read a queued or new turn may own replyCtx.
+	resultReplyCtx any
 	// busySession is the core.Session whose busy lock guards the in-flight
 	// turn. Set by getOrCreateInteractiveStateWith so /stop can release the
 	// lock after tearing the turn down (#1830).
@@ -4752,6 +4756,9 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		if e.dataDir != "" {
 			envVars = append(envVars, "CC_DATA_DIR="+e.dataDir)
 		}
+		if RelayDisabled() {
+			envVars = append(envVars, RelayDisabledEnv+"=1")
+		}
 		if exePath, err := os.Executable(); err == nil {
 			binDir := filepath.Dir(exePath)
 			if curPath := os.Getenv("PATH"); curPath != "" {
@@ -5480,6 +5487,34 @@ func (e *Engine) startUnsolicitedReader(state *interactiveState, session *Sessio
 	go e.runUnsolicitedReader(ctx, cancel, done, flushDone, state, agentSession, session, sessions, sessionKey, workspaceDir)
 }
 
+// suggestionReplyCtx is where a prompt suggestion belongs: the reply context
+// of the turn whose result it follows, else fallback.
+func (s *interactiveState) suggestionReplyCtx(fallback any) any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.resultReplyCtx != nil {
+		return s.resultReplyCtx
+	}
+	return fallback
+}
+
+// offerPromptSuggestion passes the agent's suggested next prompt to a platform
+// that can offer it (PromptSuggestionSender), with the reply context of the
+// turn it follows. Platforms without the capability never see it.
+func (e *Engine) offerPromptSuggestion(p Platform, replyCtx any, sessionKey, text string) {
+	text = strings.TrimSpace(text)
+	if p == nil || text == "" {
+		return
+	}
+	ps, ok := p.(PromptSuggestionSender)
+	if !ok {
+		return
+	}
+	if err := ps.SendPromptSuggestion(e.ctx, replyCtx, text); err != nil {
+		slog.Warn("prompt suggestion: platform could not offer it", "session", sessionKey, "platform", p.Name(), "error", err)
+	}
+}
+
 // startIdleUnsolicitedReader hands Events back to the background reader only
 // after the foreground queue is empty. The caller still owns the session lock.
 func (e *Engine) startIdleUnsolicitedReader(state *interactiveState, session *Session, sessions *SessionManager, sessionKey, workspaceDir string) {
@@ -5671,6 +5706,17 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			default:
 			}
 
+			// A prompt suggestion follows the result of the turn that just
+			// ended; it is not the start of a background turn.
+			if event.Type == EventPromptSuggestion {
+				state.mu.Lock()
+				p := state.platform
+				replyCtx := state.replyCtx
+				state.mu.Unlock()
+				e.offerPromptSuggestion(p, state.suggestionReplyCtx(replyCtx), sessionKey, event.Content)
+				continue
+			}
+
 			// Mark workspace active on first event.
 			if !turnActive {
 				turnActive = true
@@ -5715,6 +5761,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
 
 			case EventResult:
+				state.mu.Lock()
+				state.resultReplyCtx = replyCtx
+				state.mu.Unlock()
 				// Prefer the full accumulated text over event.Content, which only
 				// contains the last assistant segment. Unlike the foreground reader
 				// this path never streams mid-turn text, so preferring textParts
@@ -6206,6 +6255,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		switch event.Type {
 		case EventModelSwitch:
 			e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
+
+		case EventPromptSuggestion:
+			e.offerPromptSuggestion(p, state.suggestionReplyCtx(replyCtx), sessionKey, event.Content)
 
 		case EventHookRejected:
 			// Claude Code emits this between a Stop-hook-rejected draft and its
@@ -6787,6 +6839,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+			state.mu.Lock()
+			state.resultReplyCtx = replyCtx
+			state.mu.Unlock()
 			standaloneSilentSegment := pendingSilentSegment != "" &&
 				(event.Content == "" || isSilentReply(event.Content))
 			if pendingSilentSegment != "" && !standaloneSilentSegment {
@@ -17670,6 +17725,9 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 		envVars := []string{
 			"CC_PROJECT=" + e.name,
 			"CC_SESSION_KEY=" + sourceSessionKey,
+		}
+		if RelayDisabled() {
+			envVars = append(envVars, RelayDisabledEnv+"=1")
 		}
 		if exePath, err := os.Executable(); err == nil {
 			binDir := filepath.Dir(exePath)

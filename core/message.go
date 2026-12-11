@@ -471,6 +471,7 @@ const (
 	EventUserInputRequest  EventType = "user_input_request" // non-blocking question; answer is a user message
 	EventThinking          EventType = "thinking"           // thinking/processing status
 	EventModelSwitch       EventType = "model_switch"       // agent CLI moved the turn to another model on its own (see ModelSwitch)
+	EventPromptSuggestion  EventType = "prompt_suggestion"  // suggested next user prompt, emitted after the turn's result (Content)
 )
 
 // ModelSwitch describes a model change the agent CLI made without being asked

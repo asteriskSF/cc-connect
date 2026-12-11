@@ -357,6 +357,9 @@ func main() {
 	engines := make([]*core.Engine, 0, len(cfg.Projects))
 	effectiveWorkDirs := make([]string, 0, len(cfg.Projects))
 
+	// Before any agent is created: agents write their system prompt at start-up.
+	core.SetRelayDisabled(cfg.Relay.Disabled)
+
 	for _, proj := range cfg.Projects {
 		// Inject project-level run_as_user / run_as_env into the agent's
 		// opts map so agents that support isolation can pick them up

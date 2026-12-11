@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -562,5 +563,53 @@ func TestAccC11VanishedEventDoesNotBlockStart(t *testing.T) {
 	after := waitFor(rec2, 1, 5*time.Second)
 	if len(after) != 1 || !strings.Contains(after[0].Content, "a new message") {
 		t.Errorf("want start-up to continue past a vanished event, got %v", contents(after))
+	}
+}
+
+// --- C7: a 💡 suggestion appears in the room of the turn, and a reaction sends it once ---
+
+func reactionEvent(room id.RoomID, sender id.UserID, target id.EventID) *event.Event {
+	accEventSeq++
+	content := &event.ReactionEventContent{RelatesTo: event.RelatesTo{Type: event.RelAnnotation, EventID: target, Key: "👍"}}
+	return &event.Event{
+		Type: event.EventReaction, RoomID: room, Sender: sender,
+		ID:        id.EventID(fmt.Sprintf("$react%d-%d", accEventSeq, time.Now().UnixNano())),
+		Timestamp: time.Now().UnixMilli(),
+		Content:   event.Content{Parsed: content},
+	}
+}
+
+func TestAccC7SuggestionInTurnRoomAndReactionSendsOnce(t *testing.T) {
+	hs, p, rec := setup(t, map[string]any{"require_member": string(accOperator), "prompt_suggestions": true})
+	// The turn happened in the meeting; the operator wrote last in the direct room.
+	deliver(p, textEvent(roomDM, accOperator, "earlier direct message"))
+	if err := p.SendPromptSuggestion(context.Background(), replyContext{roomID: roomMeet, messageID: "$turn"}, "run the tests"); err != nil {
+		t.Fatalf("SendPromptSuggestion: %v", err)
+	}
+	var sugID id.EventID
+	for i, e := range hs.sentEvents() {
+		if e.Type == "m.room.message" && e.Content["body"] == "💡 run the tests" {
+			if e.Room != roomMeet || e.Content["msgtype"] != "m.notice" {
+				t.Fatalf("want the suggestion as an m.notice in the turn's room, got %+v", e)
+			}
+			sugID = id.EventID(fmt.Sprintf("$sent%d", i+1))
+		}
+	}
+	if sugID == "" {
+		t.Fatalf("suggestion not posted, sent %v", hs.sentEvents())
+	}
+	before := len(rec.all())
+	p.handleReaction(context.Background(), reactionEvent(roomMeet, accOther, sugID))
+	if n := len(rec.all()) - before; n != 0 {
+		t.Fatalf("only the operator's reaction sends a suggestion, got %d dispatched", n)
+	}
+	p.handleReaction(context.Background(), reactionEvent(roomMeet, accOperator, sugID))
+	p.handleReaction(context.Background(), reactionEvent(roomMeet, accOperator, sugID))
+	got := rec.all()[before:]
+	if len(got) != 1 {
+		t.Fatalf("want the suggestion dispatched exactly once, got %v", contents(got))
+	}
+	if !strings.Contains(got[0].Content, "run the tests") || got[0].ReplyCtx.(replyContext).roomID != roomMeet {
+		t.Errorf("want the suggestion's text dispatched in the meeting, got %q in %v", got[0].Content, got[0].ReplyCtx)
 	}
 }

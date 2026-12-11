@@ -7,9 +7,28 @@ import (
 	"net/http"
 	"os"
 	"strings"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
+// relaySwitchedOffMessage is what `cc-connect relay` prints, before exiting
+// with status 2, in an agent session of a deployment that switched the
+// built-in relay off ([relay] disabled = true).
+const relaySwitchedOffMessage = "cc-connect relay is switched off in this deployment ([relay] disabled = true).\n" +
+	"To ask or tell another agent something, use the deployment's `meet` command.\n" +
+	"To pass on the operator's words, use the deployment's `relay` command, which signs them.\n"
+
+// relaySwitchedOff reports whether the engine marked this agent session as
+// one where the built-in relay is switched off.
+func relaySwitchedOff() bool {
+	return os.Getenv(core.RelayDisabledEnv) == "1"
+}
+
 func runRelay(args []string) {
+	if relaySwitchedOff() {
+		fmt.Fprint(os.Stderr, relaySwitchedOffMessage)
+		os.Exit(2)
+	}
 	if len(args) == 0 {
 		printRelayUsage()
 		return

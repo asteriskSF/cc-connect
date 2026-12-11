@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -54,6 +55,13 @@ type Platform struct {
 	httpClient           *http.Client
 	cryptoHelper         any //nolint:unused // *cryptohelper.CryptoHelper when built with goolm tag
 	crossSigningPassword string
+
+	operatorOptions
+	localizer   atomic.Pointer[core.Localizer]
+	inbox       atomic.Pointer[inbox]
+	replayOnce  sync.Once
+	ccDataDir   string
+	operatorRun *operatorState
 }
 
 const (
@@ -107,6 +115,8 @@ func New(opts map[string]any) (core.Platform, error) {
 		slog.Info("matrix: using proxy", "proxy", u.Host)
 	}
 
+	ccDataDir, _ := opts["cc_data_dir"].(string)
+
 	return &Platform{
 		homeserver:            homeserver,
 		accessToken:           accessToken,
@@ -114,12 +124,15 @@ func New(opts map[string]any) (core.Platform, error) {
 		allowFrom:             allowFrom,
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSession,
+		operatorOptions:       parseOperatorOptions(opts),
 		autoJoin:              autoJoin,
 		proxyURL:              proxyURL,
 		autoVerify:            autoVerify,
 		crossSigningPassword:  crossSigningPassword,
 		httpClient:            httpClient,
 		dedup:                 core.MessageDedup{},
+		ccDataDir:             strings.TrimSpace(ccDataDir),
+		operatorRun:           newOperatorState(),
 	}, nil
 }
 
@@ -216,6 +229,7 @@ func (p *Platform) runConnection(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	p.openInbox(selfUserID)
 
 	// Initialize E2EE crypto helper
 	p.initE2EE(ctx, client)
@@ -233,6 +247,15 @@ func (p *Platform) runConnection(ctx context.Context) error {
 	syncer.OnEventType(event.StateMember, func(ctx context.Context, evt *event.Event) {
 		p.handleMemberState(ctx, evt)
 	})
+	syncer.OnEventType(event.EventReaction, func(ctx context.Context, evt *event.Event) {
+		p.handleReaction(ctx, evt)
+	})
+	// After the first successful sync, dispatch again the messages whose turn
+	// had not ended when the previous run stopped (durable inbox).
+	syncer.OnSync(func(_ context.Context, _ *mautrix.RespSync, _ string) bool {
+		p.replayOnce.Do(func() { go p.replayInbox(ctx) })
+		return true
+	})
 
 	// Blocks until ctx cancelled or fatal error
 	err = client.SyncWithContext(ctx)
@@ -247,43 +270,87 @@ func (p *Platform) runConnection(ctx context.Context) error {
 }
 
 func (p *Platform) handleMessage(ctx context.Context, evt *event.Event) {
+	p.handleMessageEvent(ctx, evt, false)
+}
+
+// handleMessageEvent filters and dispatches one m.room.message event. replay
+// is true for an event re-fetched from the durable inbox after a restart: it
+// skips the old-message filter, which would otherwise drop it. It reports
+// whether the event was dispatched.
+func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, replay bool) bool {
 	content, ok := evt.Content.Parsed.(*event.MessageEventContent)
 	if !ok || content == nil {
-		return
+		return false
 	}
 
 	// Skip own messages
 	selfID := p.getSelfUserID()
 	if evt.Sender == selfID {
-		return
+		return false
+	}
+	senderStr := evt.Sender.String()
+
+	// With require_member, edits (m.replace) are not new messages: only the
+	// operator's edit reaches the agent, with its new text; others' edits
+	// (e.g. another agent's streamed reply) are dropped. Another bridge's
+	// m.notice is a status line, never a message to answer.
+	edited := false
+	if p.requireMember != "" {
+		if content.RelatesTo != nil && content.RelatesTo.Type == event.RelReplace {
+			if !p.isOperator(senderStr) || content.NewContent == nil {
+				return false
+			}
+			content = content.NewContent
+			edited = true
+		}
+		if content.MsgType == event.MsgNotice && !p.isOperator(senderStr) {
+			return false
+		}
+	}
+
+	// A journalled message is dispatched by the replay (or is in a running
+	// turn); its live copy must not mark it seen before the replay gets to it.
+	if !replay && p.awaitingReplay(evt.ID) {
+		return false
 	}
 
 	// Dedup
 	if p.dedup.IsDuplicate(evt.ID.String()) {
-		return
+		return false
 	}
 
 	// Old message check
 	msgTime := time.UnixMilli(evt.Timestamp)
-	if core.IsOldMessage(msgTime) {
+	if !replay && core.IsOldMessage(msgTime) {
 		slog.Debug("matrix: ignoring old message", "event_id", evt.ID, "time", msgTime)
-		return
+		return false
 	}
 
 	// Allow-from check
-	senderStr := evt.Sender.String()
 	if !core.AllowList(p.allowFrom, senderStr) {
 		slog.Debug("matrix: message from unauthorized user", "user", senderStr)
-		return
+		return false
 	}
 
 	roomID := evt.RoomID
+	if p.requireMember != "" && !p.roomHasMember(ctx, roomID, p.requireMember) {
+		slog.Info("matrix: ignoring message in a room without the required member",
+			"room", roomID, "sender", senderStr)
+		return false
+	}
+	if !p.allowTurn(ctx, roomID, senderStr) {
+		return false
+	}
 	isDM := p.isDMRoom(ctx, roomID)
 
 	// Group mention check
+	addressed := true
 	if !isDM && !p.groupReplyAll {
 		if !p.isDirectedAtBot(content, selfID) {
-			return
+			if !p.listenAll {
+				return false
+			}
+			addressed = !mentionsSomeoneElse(content, selfID)
 		}
 	}
 
@@ -293,12 +360,32 @@ func (p *Platform) handleMessage(ctx context.Context, evt *event.Event) {
 
 	rctx := replyContext{roomID: roomID, messageID: evt.ID}
 
+	if isDM && p.isOperator(senderStr) {
+		p.operatorRun.setLastDirect(roomID)
+	}
+	if p.isOperator(senderStr) {
+		if handled := p.runBridgeCommand(content.Body, rctx, sessionKey, channelKey); handled {
+			return false
+		}
+	}
+	label := p.messageLabel(ctx, roomID, isDM, senderStr, userName, content.Body, addressed, edited)
+
+	if raw, ok := evt.Content.Raw[relayField]; ok && p.relayKeysDir != "" {
+		p.journalAndDispatch(&core.Message{
+			SessionKey: sessionKey, Platform: "matrix",
+			UserID: senderStr, UserName: userName,
+			Content: label + p.renderRelay(raw, senderStr, selfID), MessageID: evt.ID.String(),
+			ChannelKey: channelKey, ReplyCtx: rctx,
+		})
+		return true
+	}
+
 	// Handle different message types
 	msgType := content.MsgType
 	switch msgType {
 	case event.MsgText, event.MsgNotice, event.MsgEmote:
-		text := stripBotMention(content.Body, selfID)
-		p.dispatch(&core.Message{
+		text := label + stripBotMention(content.Body, selfID)
+		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
 			Content: text, MessageID: evt.ID.String(),
@@ -308,10 +395,10 @@ func (p *Platform) handleMessage(ctx context.Context, evt *event.Event) {
 		img, err := p.downloadMedia(ctx, content)
 		if err != nil {
 			slog.Error("matrix: download image failed", "error", err)
-			return
+			return false
 		}
-		caption := stripBotMention(content.Body, selfID)
-		p.dispatch(&core.Message{
+		caption := label + stripBotMention(content.Body, selfID)
+		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
 			Content: caption, MessageID: evt.ID.String(),
@@ -322,10 +409,10 @@ func (p *Platform) handleMessage(ctx context.Context, evt *event.Event) {
 		file, err := p.downloadFileMedia(ctx, content)
 		if err != nil {
 			slog.Error("matrix: download file failed", "error", err)
-			return
+			return false
 		}
-		caption := stripBotMention(content.Body, selfID)
-		p.dispatch(&core.Message{
+		caption := label + stripBotMention(content.Body, selfID)
+		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
 			Content: caption, MessageID: evt.ID.String(),
@@ -336,9 +423,9 @@ func (p *Platform) handleMessage(ctx context.Context, evt *event.Event) {
 		audio, err := p.downloadAudioMedia(ctx, content)
 		if err != nil {
 			slog.Error("matrix: download audio failed", "error", err)
-			return
+			return false
 		}
-		p.dispatch(&core.Message{
+		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
 			MessageID:  evt.ID.String(),
@@ -347,7 +434,9 @@ func (p *Platform) handleMessage(ctx context.Context, evt *event.Event) {
 		})
 	default:
 		slog.Debug("matrix: ignoring unsupported message type", "type", msgType)
+		return false
 	}
+	return true
 }
 
 func (p *Platform) handleMemberState(ctx context.Context, evt *event.Event) {
@@ -383,24 +472,33 @@ func (p *Platform) dispatch(msg *core.Message) {
 
 // sendRoomEvent sends an event to a room, encrypting it if E2EE is available and the room is encrypted.
 func (p *Platform) sendRoomEvent(ctx context.Context, roomID id.RoomID, evtType event.Type, content any) error {
+	_, err := p.sendRoomEventID(ctx, roomID, evtType, content)
+	return err
+}
+
+// sendRoomEventID is sendRoomEvent that also returns the sent event's ID.
+func (p *Platform) sendRoomEventID(ctx context.Context, roomID id.RoomID, evtType event.Type, content any) (id.EventID, error) {
 	client := p.getClient()
 	if client == nil {
-		return fmt.Errorf("matrix: not connected")
+		return "", fmt.Errorf("matrix: not connected")
 	}
 
 	// Try E2EE path first (only available when built with goolm tag)
-	if handled, err := p.tryEncryptAndSend(ctx, client, roomID, evtType, content); handled {
-		return err
+	if handled, evtID, err := p.tryEncryptAndSend(ctx, client, roomID, evtType, content); handled {
+		return evtID, err
 	}
 
-	_, err := client.SendMessageEvent(ctx, roomID, evtType, content)
+	resp, err := client.SendMessageEvent(ctx, roomID, evtType, content)
 	if err != nil {
-		return fmt.Errorf("matrix: send: %w", err)
+		return "", fmt.Errorf("matrix: send: %w", err)
 	}
-	return nil
+	return resp.EventID, nil
 }
 
 func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
+	if p.isPass(content) {
+		return nil // listen_all: the agent chose to stay quiet
+	}
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("matrix: invalid reply context type %T", rctx)
@@ -408,6 +506,7 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 
 	parsed := format.RenderMarkdown(content, true, false)
 	parsed.Body = content
+	p.markNotice(&parsed, content)
 	if content != "" {
 		parsed.RelatesTo = &event.RelatesTo{}
 		parsed.RelatesTo.SetReplyTo(rc.messageID)
@@ -417,6 +516,9 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 }
 
 func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
+	if p.isPass(content) {
+		return nil // listen_all: the agent chose to stay quiet
+	}
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("matrix: invalid reply context type %T", rctx)
@@ -424,6 +526,7 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 
 	parsed := format.RenderMarkdown(content, true, false)
 	parsed.Body = content
+	p.markNotice(&parsed, content)
 
 	return p.sendRoomEvent(ctx, rc.roomID, event.EventMessage, &parsed)
 }
@@ -542,12 +645,24 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 	return p.sendRoomEvent(ctx, rc.roomID, event.EventMessage, content)
 }
 
+// StartTyping shows the typing indicator for a turn. Its stop function marks
+// the end of the turn, so it also removes the message from the durable inbox.
 func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return func() {}
 	}
+	stopTyping := p.startTyping(ctx, rc)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			stopTyping()
+			p.inboxDone(rc.messageID)
+		})
+	}
+}
 
+func (p *Platform) startTyping(ctx context.Context, rc replyContext) (stop func()) {
 	client := p.getClient()
 	if client == nil {
 		return func() {}
@@ -584,6 +699,9 @@ func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 }
 
 func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content string) error {
+	if p.isPass(content) {
+		return nil // listen_all: the agent chose to stay quiet
+	}
 	rc, ok := previewHandle.(replyContext)
 	if !ok {
 		return fmt.Errorf("matrix: invalid preview handle type %T", previewHandle)
@@ -591,6 +709,7 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 
 	parsed := format.RenderMarkdown(content, true, false)
 	parsed.Body = content
+	p.markNotice(&parsed, content)
 
 	// Copy the new content for m.replace relation
 	newContent := parsed
@@ -618,6 +737,13 @@ func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 	if rest == "" {
 		return nil, fmt.Errorf("matrix: invalid session key %q", sessionKey)
 	}
+	if sessionKey == singleSessionKey {
+		// single_session: reply where the operator last wrote directly
+		if room := p.operatorRun.lastDirectRoom(); room != "" {
+			return replyContext{roomID: room}, nil
+		}
+		return nil, fmt.Errorf("matrix: no direct room known yet for %q", sessionKey)
+	}
 
 	// Find boundary between room ID and optional user ID.
 	// User IDs start with @, so ":@" only appears at the roomID:userID boundary.
@@ -637,6 +763,9 @@ func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 // --- Internal helpers ---
 
 func (p *Platform) buildSessionKey(roomID id.RoomID, sender id.UserID) string {
+	if p.singleSession {
+		return singleSessionKey
+	}
 	if p.shareSessionInChannel {
 		return fmt.Sprintf("matrix:%s", roomID)
 	}
@@ -667,6 +796,23 @@ func (p *Platform) isDirectedAtBot(content *event.MessageEventContent, selfID id
 	// Check plain body for @user:server mention
 	if strings.Contains(content.Body, selfID.String()) {
 		return true
+	}
+	// Intentional mentions metadata, and a typed "@localpart" as a whole word
+	if content.Mentions != nil && content.Mentions.Has(selfID) {
+		return true
+	}
+	if hasAtName(content.Body, selfID.Localpart()) {
+		return true
+	}
+	// Room-wide mentions: Matrix @room (also as metadata) and @here, @all,
+	// @channel, @everyone
+	if content.Mentions != nil && content.Mentions.Room {
+		return true
+	}
+	for _, w := range roomWideNames {
+		if hasAtName(content.Body, w) {
+			return true
+		}
 	}
 	return false
 }
@@ -869,4 +1015,6 @@ var (
 	_ core.FileSender                = (*Platform)(nil)
 	_ core.MessageUpdater            = (*Platform)(nil)
 	_ core.TypingIndicator           = (*Platform)(nil)
+	_ core.PromptSuggestionSender    = (*Platform)(nil)
+	_ core.LocalizerAware            = (*Platform)(nil)
 )
