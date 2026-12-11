@@ -1157,7 +1157,7 @@ func TestRouterSessionKeepsVerboseForStreamJSON(t *testing.T) {
 	cs, err := newClaudeSession(ctx, t.TempDir(), os.Args[0],
 		[]string{"-test.run=TestHelperProcess", "--", "sleep"}, "", "", "", "", "default", "", "", nil, nil, nil,
 		[]string{"GO_WANT_HELPER_PROCESS=1", "ANTHROPIC_BASE_URL=http://127.0.0.1:3456"}, "",
-		core.SpawnOptions{}, 0, 0, "", "")
+		core.SpawnOptions{}, 0, 0, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1256,10 +1256,11 @@ func TestNewClaudeSession_NoReplayFlagKeepsProcessAlive(t *testing.T) {
 		[]string{"GO_WANT_HELPER_PROCESS=1"}, // extraEnv: route child into helper branch
 		"",                                   // platformPrompt
 		spawnOpts,
-		0,  // maxContextTokens
-		0,  // ctxWindowTokens
-		"", // ccDataDir (lets ensureSharedSystemPromptFile fall back to TempDir)
-		"", // lang
+		0,     // maxContextTokens
+		0,     // ctxWindowTokens
+		"",    // ccDataDir (lets ensureSharedSystemPromptFile fall back to TempDir)
+		"",    // lang
+		false, // promptSuggestions
 	)
 	if err != nil {
 		t.Fatalf("newClaudeSession: %v", err)

@@ -470,6 +470,16 @@ const (
 	MsgAskQuestionStale       MsgKey = "ask_question_stale"
 	MsgAskQuestionCustomInput MsgKey = "ask_question_custom_input"
 
+	// Notices a chat platform posts itself for operator-only room features
+	// (agent turn limit, /fork, /rename, prompt suggestions). Each is a
+	// fmt template; the platform adds its own leading emoji.
+	MsgAgentTurnLimitPaused MsgKey = "agent_turn_limit_paused"
+	MsgForkStarted          MsgKey = "fork_started"
+	MsgRenameUsage          MsgKey = "rename_usage"
+	MsgRenameFailed         MsgKey = "rename_failed"
+	MsgRenameDone           MsgKey = "rename_done"
+	MsgSuggestionSent       MsgKey = "suggestion_sent"
+
 	MsgCommandsTitle        MsgKey = "commands_title"
 	MsgCommandsEmpty        MsgKey = "commands_empty"
 	MsgCommandsHint         MsgKey = "commands_hint"
@@ -2910,6 +2920,48 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "已回答",
 		LangJapanese:           "回答済み",
 		LangSpanish:            "Respondido",
+	},
+	MsgAgentTurnLimitPaused: {
+		LangEnglish:            "Turn limit reached: %d agent messages since %s last wrote. Waiting for %s.",
+		LangChinese:            "已达到轮次上限：自 %[2]s 上次发言以来已有 %[1]d 条 agent 消息。等待 %[3]s。",
+		LangTraditionalChinese: "已達到輪次上限：自 %[2]s 上次發言以來已有 %[1]d 則 agent 訊息。等待 %[3]s。",
+		LangJapanese:           "ターン上限に達しました：%[2]s の最後の発言以降、エージェントのメッセージが %[1]d 件あります。%[3]s を待っています。",
+		LangSpanish:            "Límite de turnos alcanzado: %d mensajes de agentes desde que %s escribió por última vez. Esperando a %s.",
+	},
+	MsgForkStarted: {
+		LangEnglish:            "Forking %s … (about 30 seconds)",
+		LangChinese:            "正在分叉 %s …（约 30 秒）",
+		LangTraditionalChinese: "正在分叉 %s …（約 30 秒）",
+		LangJapanese:           "%s をフォークしています…（約 30 秒）",
+		LangSpanish:            "Bifurcando %s … (unos 30 segundos)",
+	},
+	MsgRenameUsage: {
+		LangEnglish:            "Usage: /rename <new name> (up to 40 characters).",
+		LangChinese:            "用法：/rename <新名称>（最多 40 个字符）。",
+		LangTraditionalChinese: "用法：/rename <新名稱>（最多 40 個字元）。",
+		LangJapanese:           "使い方：/rename <新しい名前>（40 文字まで）。",
+		LangSpanish:            "Uso: /rename <nuevo nombre> (hasta 40 caracteres).",
+	},
+	MsgRenameFailed: {
+		LangEnglish:            "Rename failed: %s",
+		LangChinese:            "重命名失败：%s",
+		LangTraditionalChinese: "重新命名失敗：%s",
+		LangJapanese:           "名前の変更に失敗しました：%s",
+		LangSpanish:            "No se pudo cambiar el nombre: %s",
+	},
+	MsgRenameDone: {
+		LangEnglish:            "Renamed to %s. The user ID stays %s, so other agents still reach it.",
+		LangChinese:            "已重命名为 %s。用户 ID 仍为 %s，其他 agent 仍可联系到它。",
+		LangTraditionalChinese: "已重新命名為 %s。使用者 ID 仍為 %s，其他 agent 仍可聯絡到它。",
+		LangJapanese:           "%s に名前を変更しました。ユーザー ID は %s のままなので、他のエージェントからも引き続き連絡できます。",
+		LangSpanish:            "Renombrado a %s. El ID de usuario sigue siendo %s, así que los demás agentes lo siguen encontrando.",
+	},
+	MsgSuggestionSent: {
+		LangEnglish:            "you sent: %s",
+		LangChinese:            "你已发送：%s",
+		LangTraditionalChinese: "你已傳送：%s",
+		LangJapanese:           "送信しました：%s",
+		LangSpanish:            "enviaste: %s",
 	},
 	MsgAskQuestionStale: {
 		LangEnglish:            "⚠️ That question was already answered or is no longer active, so this answer was not sent to the agent.",

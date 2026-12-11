@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 )
 
@@ -198,13 +199,46 @@ Use this sparingly; when in doubt, send a brief reply instead.
 // See Issue #1655 for the original feature request and the owner-approved
 // scope: zh + en translations on these four tools; other languages come
 // later as follow-up PRs.
+//
+// When the built-in relay is switched off (SetRelayDisabled), the relay
+// section is left out so the agent is not told about a command that refuses
+// to run.
 func AgentSystemPromptForLang(lang Language) string {
-	return agentSystemPromptHeader +
+	prompt := agentSystemPromptHeader +
 		i18nT(lang, MsgAgentSendToolPrompt) +
 		"\n\n" + i18nT(lang, MsgAgentCronToolPrompt) +
-		"\n\n" + i18nT(lang, MsgAgentTimerToolPrompt) +
-		"\n\n" + i18nT(lang, MsgAgentRelayToolPrompt) +
-		agentSystemPromptFooter
+		"\n\n" + i18nT(lang, MsgAgentTimerToolPrompt)
+	if !RelayDisabled() {
+		prompt += "\n\n" + i18nT(lang, MsgAgentRelayToolPrompt)
+	}
+	return prompt + agentSystemPromptFooter
+}
+
+// relayDisabled is set once at start-up from [relay] disabled, before any
+// agent is created, and read whenever an agent's system prompt is built.
+var relayDisabled atomic.Bool
+
+// SetRelayDisabled switches cc-connect's built-in bot-to-bot relay off or on.
+// Switched off, the agent system prompt has no relay section and the engine
+// tells agent sessions (CC_RELAY_DISABLED=1) so `cc-connect relay` refuses to
+// run. Deployments that pass messages between agents with their own tools use
+// it so agents are not offered two ways to do one thing.
+func SetRelayDisabled(disabled bool) { relayDisabled.Store(disabled) }
+
+// RelayDisabled reports whether the built-in relay is switched off.
+func RelayDisabled() bool { return relayDisabled.Load() }
+
+// RelayDisabledEnv is the environment variable the engine sets for agent
+// sessions when the built-in relay is switched off.
+const RelayDisabledEnv = "CC_RELAY_DISABLED"
+
+// PromptSuggestionSender is an optional interface for platforms that can offer
+// the agent's suggested next prompt to the user, e.g. as a notice the user
+// sends with one reaction. The engine calls it with the reply context of the
+// turn the suggestion follows, so it lands where that conversation happened.
+// Platforms that don't implement it never see suggestions.
+type PromptSuggestionSender interface {
+	SendPromptSuggestion(ctx context.Context, replyCtx any, text string) error
 }
 
 // SystemPromptSupporter is an optional marker interface for agents that

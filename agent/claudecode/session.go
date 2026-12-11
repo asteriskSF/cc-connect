@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -296,7 +297,7 @@ func buildAppendSystemPrompt(agentPrompt, platformPrompt, userAppend string) str
 	return strings.Join(parts, "\n")
 }
 
-func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs []string, cmdArgsFlag string, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt string, allowedTools, disallowedTools []string, pluginDirs []string, extraEnv []string, platformPrompt string, spawnOpts core.SpawnOptions, maxContextTokens int, ctxWindowTokens int, ccDataDir string, lang core.Language, toolResultMaxLen ...int) (*claudeSession, error) {
+func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs []string, cmdArgsFlag string, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt string, allowedTools, disallowedTools []string, pluginDirs []string, extraEnv []string, platformPrompt string, spawnOpts core.SpawnOptions, maxContextTokens int, ctxWindowTokens int, ccDataDir string, lang core.Language, promptSuggestions bool, toolResultMaxLen ...int) (*claudeSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	resultLimit := defaultToolResultMaxLen
 	if len(toolResultMaxLen) > 0 && toolResultMaxLen[0] > 0 {
@@ -406,6 +407,11 @@ func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs 
 	}
 	if maxContextTokens > 0 {
 		innerArgs = append(innerArgs, "--max-context-tokens", strconv.Itoa(maxContextTokens))
+	}
+	// prompt_suggestions: ask Claude Code for a suggested next prompt after
+	// each turn, unless cmd already carries the flag.
+	if promptSuggestions && !carriesFlag(cliExtraArgs, promptSuggestionsFlag) {
+		innerArgs = append(innerArgs, promptSuggestionsFlag)
 	}
 
 	// outerArgs are understood by both the wrapper and Claude CLI directly.
@@ -714,6 +720,8 @@ func (cs *claudeSession) handleReadLoopLine(line string) {
 			code, _ := info["errorCode"].(string)
 			cs.quotaCredits = code == "credits_required"
 		}
+	case "prompt_suggestion":
+		cs.handlePromptSuggestion(raw)
 	case "system":
 		cs.handleSystem(raw)
 	case "assistant":
@@ -735,6 +743,36 @@ func (cs *claudeSession) handleReadLoopLine(line string) {
 		// Settings responses can contain credentials. Unknown or malformed
 		// envelopes must not make the response body reach debug logs.
 		slog.Debug("claudeSession: unrecognized event type", "bytes", len(line))
+	}
+}
+
+// promptSuggestionsFlag makes Claude Code print a prompt_suggestion line, a
+// suggested next user prompt, after each turn's result.
+const promptSuggestionsFlag = "--prompt-suggestions"
+
+// carriesFlag reports whether args already hold flag, as an argument of its
+// own or inside a bundled argument string (cmd_args_flag wrappers).
+func carriesFlag(args []string, flag string) bool {
+	for _, a := range args {
+		if slices.Contains(strings.Fields(a), flag) {
+			return true
+		}
+	}
+	return false
+}
+
+// handlePromptSuggestion passes Claude Code's suggested next prompt on as an
+// EventPromptSuggestion. It comes after the turn's result; the engine offers it
+// to platforms that can show it.
+func (cs *claudeSession) handlePromptSuggestion(raw map[string]any) {
+	text, _ := raw["suggestion"].(string)
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	select {
+	case cs.events <- core.Event{Type: core.EventPromptSuggestion, Content: text}:
+	case <-cs.ctx.Done():
 	}
 }
 
