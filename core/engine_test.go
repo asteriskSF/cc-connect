@@ -18437,3 +18437,162 @@ func TestPromptSuggestionKeepsItsTurnsReplyCtxWhenAMessageIsQueued(t *testing.T)
 		t.Errorf("want the suggestion in the room of the turn it follows, got %v", got)
 	}
 }
+
+// abortRecordingPlatform records, in order, TurnAborted and typing-stop calls.
+type abortRecordingPlatform struct {
+	stubPlatformEngine
+	logMu sync.Mutex
+	log   []string
+}
+
+func (p *abortRecordingPlatform) record(s string) {
+	p.logMu.Lock()
+	p.log = append(p.log, s)
+	p.logMu.Unlock()
+}
+
+func (p *abortRecordingPlatform) getLog() []string {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	return append([]string(nil), p.log...)
+}
+
+func (p *abortRecordingPlatform) StartTyping(_ context.Context, replyCtx any) func() {
+	return func() { p.record(fmt.Sprintf("stop:%v", replyCtx)) }
+}
+
+func (p *abortRecordingPlatform) TurnAborted(replyCtx any) {
+	p.record(fmt.Sprintf("abort:%v", replyCtx))
+}
+
+// holdingSession never answers; Close ends its event stream, as an agent
+// process that exits does.
+type holdingSession struct {
+	events    chan Event
+	sent      chan struct{}
+	sendErr   error
+	closeOnce sync.Once
+	closed    atomic.Bool
+}
+
+func newHoldingSession() *holdingSession {
+	return &holdingSession{events: make(chan Event), sent: make(chan struct{}, 4)}
+}
+
+func (s *holdingSession) Send(string, string, []ImageAttachment, []FileAttachment) error {
+	s.sent <- struct{}{}
+	return s.sendErr
+}
+func (s *holdingSession) RespondPermission(string, PermissionResult) error { return nil }
+func (s *holdingSession) Events() <-chan Event                             { return s.events }
+func (s *holdingSession) CurrentSessionID() string                         { return "holding" }
+func (s *holdingSession) Alive() bool                                      { return !s.closed.Load() }
+func (s *holdingSession) Close() error {
+	s.die(false)
+	return nil
+}
+
+// die ends the session as a killed process does: no longer alive, an
+// optional error event, then the event stream closes.
+func (s *holdingSession) die(withError bool) {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		if withError {
+			s.events <- Event{Type: EventError, Error: errors.New("process killed")}
+		}
+		close(s.events)
+	})
+}
+
+func waitSent(t *testing.T, s *holdingSession) {
+	t.Helper()
+	select {
+	case <-s.sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the prompt never reached the agent")
+	}
+}
+
+// A turn cut short (the agent process exits mid-turn, or the engine stops)
+// is reported with TurnAborted before its typing stop; a finished turn is not.
+func TestTurnAbortedBeforeTypingStop(t *testing.T) {
+	waitLog := func(t *testing.T, p *abortRecordingPlatform, n int) []string {
+		t.Helper()
+		waitUntil(t, "the turn to end", func() bool { return len(p.getLog()) >= n })
+		time.Sleep(100 * time.Millisecond)
+		return p.getLog()
+	}
+
+	t.Run("finished turn", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		e := newScriptedEngine(t, p)
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-done"})
+		if got := waitLog(t, p, 1); len(got) != 1 || got[0] != "stop:ctx-done" {
+			t.Errorf("want only the typing stop, got %v", got)
+		}
+	})
+
+	t.Run("agent exits mid-turn", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-exit"})
+		waitSent(t, s)
+		_ = s.Close()
+		if got := waitLog(t, p, 2); len(got) != 2 || got[0] != "abort:ctx-exit" || got[1] != "stop:ctx-exit" {
+			t.Errorf("want abort then stop, got %v", got)
+		}
+	})
+
+	t.Run("agent dies with an error", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-err"})
+		waitSent(t, s)
+		go s.die(true)
+		if got := waitLog(t, p, 2); len(got) != 2 || got[0] != "abort:ctx-err" || got[1] != "stop:ctx-err" {
+			t.Errorf("want abort then stop, got %v", got)
+		}
+	})
+
+	t.Run("turn error, agent alive", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-turnerr"})
+		waitSent(t, s)
+		s.events <- Event{Type: EventError, Error: errors.New("turn failed")}
+		if got := waitLog(t, p, 1); len(got) != 1 || got[0] != "stop:ctx-turnerr" {
+			t.Errorf("a per-turn error on a live agent ends the turn: want only the stop, got %v", got)
+		}
+	})
+
+	t.Run("send fails, agent dead", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		s := newHoldingSession()
+		s.sendErr = errors.New("broken pipe")
+		s.closed.Store(true)
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-pipe"})
+		if got := waitLog(t, p, 2); len(got) < 2 || got[0] != "abort:ctx-pipe" || got[1] != "stop:ctx-pipe" {
+			t.Errorf("want abort then stop, got %v", got)
+		}
+	})
+
+	t.Run("engine stops mid-turn", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-stop"})
+		waitSent(t, s)
+		_ = e.Stop()
+		if got := waitLog(t, p, 2); len(got) != 2 || got[0] != "abort:ctx-stop" || got[1] != "stop:ctx-stop" {
+			t.Errorf("want abort then stop, got %v", got)
+		}
+	})
+}

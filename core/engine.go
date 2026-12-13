@@ -5487,6 +5487,15 @@ func (e *Engine) startUnsolicitedReader(state *interactiveState, session *Sessio
 	go e.runUnsolicitedReader(ctx, cancel, done, flushDone, state, agentSession, session, sessions, sessionKey, workspaceDir)
 }
 
+// notifyTurnAborted tells a platform that tracks answered messages
+// (TurnAbortNotifier) that the turn for replyCtx ended without the agent's
+// answer. Call it before the turn's typing stop function runs.
+func notifyTurnAborted(p Platform, replyCtx any) {
+	if tan, ok := p.(TurnAbortNotifier); ok {
+		tan.TurnAborted(replyCtx)
+	}
+}
+
 // suggestionReplyCtx is where a prompt suggestion belongs: the reply context
 // of the turn whose result it follows, else fallback.
 func (s *interactiveState) suggestionReplyCtx(fallback any) any {
@@ -6118,6 +6127,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if err != nil {
 				slog.Error("failed to send prompt", "error", err, "session_key", sessionKey)
 				sp.discard()
+				if state.agentSession == nil || !state.agentSession.Alive() {
+					// The agent died before taking the prompt: the turn never
+					// got its answer.
+					state.mu.Lock()
+					abortedOn := state.platform
+					state.mu.Unlock()
+					notifyTurnAborted(abortedOn, replyCtx)
+				}
 				if stopTyping != nil {
 					stopTyping()
 					stopTyping = nil
@@ -6198,7 +6215,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		case <-e.ctx.Done():
 			state.mu.Lock()
 			state.eventsNeedResync = true
+			p := state.platform
 			state.mu.Unlock()
+			notifyTurnAborted(p, replyCtx)
 			return
 		}
 
@@ -7544,6 +7563,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Some agents (e.g. Codex) emit EventError for per-turn failures
 			// while keeping the session alive for subsequent turns.
 			if state.agentSession == nil || !state.agentSession.Alive() {
+				// The agent died mid-turn (a crash, or a signal sent to the
+				// whole service): the turn never got its answer.
+				notifyTurnAborted(p, replyCtx)
 				e.cleanupInteractiveStateForRestart(sessionKey, state)
 			}
 			return
@@ -7555,7 +7577,9 @@ channelClosed:
 	slog.Warn("agent process exited", "session_key", sessionKey)
 	state.mu.Lock()
 	state.eventsNeedResync = true
+	abortedOn := state.platform
 	state.mu.Unlock()
+	notifyTurnAborted(abortedOn, replyCtx)
 	e.cleanupInteractiveStateForRestart(sessionKey, state)
 
 	if len(textParts) > 0 {

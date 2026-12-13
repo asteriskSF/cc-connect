@@ -646,7 +646,12 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 }
 
 // StartTyping shows the typing indicator for a turn. Its stop function marks
-// the end of the turn, so it also removes the message from the durable inbox.
+// the end of the turn, so it also removes the message from the durable inbox,
+// unless the turn was cut short: the engine reported it aborted (TurnAborted:
+// the agent process exited mid-turn, e.g. killed with the service, or the
+// engine is shutting down), or the engine's context is already cancelled, or
+// the platform is stopping. That message keeps its journal entry and is
+// dispatched again after the next start.
 func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 	rc, ok := rctx.(replyContext)
 	if !ok {
@@ -657,6 +662,11 @@ func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 	return func() {
 		once.Do(func() {
 			stopTyping()
+			if p.takeAborted(rc.messageID) || ctx.Err() != nil || p.isStopping() {
+				slog.Info("matrix: turn ended by shutdown; the message stays journalled for replay",
+					"event_id", rc.messageID)
+				return
+			}
 			p.inboxDone(rc.messageID)
 		})
 	}
@@ -1017,4 +1027,5 @@ var (
 	_ core.TypingIndicator           = (*Platform)(nil)
 	_ core.PromptSuggestionSender    = (*Platform)(nil)
 	_ core.LocalizerAware            = (*Platform)(nil)
+	_ core.TurnAbortNotifier         = (*Platform)(nil)
 )

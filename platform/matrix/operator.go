@@ -71,6 +71,9 @@ type operatorState struct {
 	relaySeen  map[string]bool
 	agentTurns map[id.RoomID]int
 	roomNames  sync.Map // id.RoomID -> label
+	// abortedTurns holds the event IDs of turns the engine reported aborted
+	// whose typing stop has not run yet (durable inbox).
+	abortedTurns sync.Map // id.EventID -> struct{}
 }
 
 func newOperatorState() *operatorState {

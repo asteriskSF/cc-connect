@@ -273,6 +273,16 @@ type TypingIndicator interface {
 	StartTyping(ctx context.Context, replyCtx any) (stop func())
 }
 
+// TurnAbortNotifier is an optional interface for platforms that track
+// whether a message got its answer, e.g. to deliver it again after a
+// restart. The engine calls TurnAborted for a turn that ended without the
+// agent's answer, because the agent process exited mid-turn or the engine is
+// shutting down, before it calls that turn's typing stop function. A turn
+// whose typing stops without a TurnAborted call ended normally.
+type TurnAbortNotifier interface {
+	TurnAborted(replyCtx any)
+}
+
 // TypingIndicatorDone is an optional interface for platforms that can show a
 // "done" reaction after processing completes. The engine calls AddDoneReaction
 // when the agent finishes a multi-round turn in quiet mode, so the user gets

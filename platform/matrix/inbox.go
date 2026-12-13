@@ -202,6 +202,28 @@ func (p *Platform) awaitingReplay(evtID id.EventID) bool {
 	return in != nil && in.has(evtID)
 }
 
+// TurnAborted implements core.TurnAbortNotifier: the turn for rctx ended
+// without the agent's answer, so its typing stop must keep the message in
+// the journal.
+func (p *Platform) TurnAborted(rctx any) {
+	if p.operatorRun == nil {
+		return
+	}
+	if rc, ok := rctx.(replyContext); ok && rc.messageID != "" {
+		p.operatorRun.abortedTurns.Store(rc.messageID, struct{}{})
+	}
+}
+
+// takeAborted reports whether the engine marked the turn for evtID aborted,
+// and forgets the mark.
+func (p *Platform) takeAborted(evtID id.EventID) bool {
+	if p.operatorRun == nil {
+		return false
+	}
+	_, aborted := p.operatorRun.abortedTurns.LoadAndDelete(evtID)
+	return aborted
+}
+
 // inboxDone removes a message whose turn ended from the journal.
 func (p *Platform) inboxDone(evtID id.EventID) {
 	if in := p.inbox.Load(); in != nil {
