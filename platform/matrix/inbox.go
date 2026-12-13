@@ -51,13 +51,18 @@ type inbox struct {
 
 // inboxPath is the journal file of the bot selfID in dataDir.
 func inboxPath(dataDir string, selfID id.UserID) string {
-	name := strings.Map(func(r rune) rune {
+	return filepath.Join(dataDir, "matrix-inbox-"+fileSafeLocalpart(selfID)+".json")
+}
+
+// fileSafeLocalpart is selfID's localpart with every character a file name
+// should not hold replaced by "_", for the bot's own files in cc_data_dir.
+func fileSafeLocalpart(selfID id.UserID) string {
+	return strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.' || r == '=' {
 			return r
 		}
 		return '_'
 	}, selfID.Localpart())
-	return filepath.Join(dataDir, "matrix-inbox-"+name+".json")
 }
 
 // loadInbox reads the journal at path; a missing file is an empty journal.

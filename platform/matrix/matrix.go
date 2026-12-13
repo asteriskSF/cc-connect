@@ -374,7 +374,7 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
-			Content: label + p.renderRelay(raw, senderStr, selfID), MessageID: evt.ID.String(),
+			Content: label + p.renderRelay(raw, senderStr, selfID, evt.ID), MessageID: evt.ID.String(),
 			ChannelKey: channelKey, ReplyCtx: rctx,
 		})
 		return true
