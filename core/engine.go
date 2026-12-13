@@ -576,6 +576,9 @@ type interactiveState struct {
 	// result was read. A prompt suggestion follows its turn's result, and by
 	// the time it is read a queued or new turn may own replyCtx.
 	resultReplyCtx any
+	// resultSilent reports that the turn of resultReplyCtx resolved to
+	// NO_REPLY: it sent nothing, so neither does its prompt suggestion.
+	resultSilent bool
 	// busySession is the core.Session whose busy lock guards the in-flight
 	// turn. Set by getOrCreateInteractiveStateWith so /stop can release the
 	// lock after tearing the turn down (#1830).
@@ -5497,22 +5500,38 @@ func notifyTurnAborted(p Platform, replyCtx any) {
 }
 
 // suggestionReplyCtx is where a prompt suggestion belongs: the reply context
-// of the turn whose result it follows, else fallback.
-func (s *interactiveState) suggestionReplyCtx(fallback any) any {
+// of the turn whose result it follows, else fallback. silent reports that
+// that turn resolved to NO_REPLY.
+func (s *interactiveState) suggestionReplyCtx(fallback any) (replyCtx any, silent bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.resultReplyCtx != nil {
-		return s.resultReplyCtx
+		return s.resultReplyCtx, s.resultSilent
 	}
-	return fallback
+	return fallback, false
+}
+
+// markResultSilent records that the turn whose result was read last
+// resolved to NO_REPLY.
+func (s *interactiveState) markResultSilent() {
+	s.mu.Lock()
+	s.resultSilent = true
+	s.mu.Unlock()
 }
 
 // offerPromptSuggestion passes the agent's suggested next prompt to a platform
 // that can offer it (PromptSuggestionSender), with the reply context of the
-// turn it follows. Platforms without the capability never see it.
-func (e *Engine) offerPromptSuggestion(p Platform, replyCtx any, sessionKey, text string) {
+// turn it follows. Platforms without the capability never see it, and no
+// platform sees one that follows a NO_REPLY turn: a silent agent sends
+// nothing.
+func (e *Engine) offerPromptSuggestion(p Platform, state *interactiveState, fallback any, sessionKey, text string) {
 	text = strings.TrimSpace(text)
 	if p == nil || text == "" {
+		return
+	}
+	replyCtx, silent := state.suggestionReplyCtx(fallback)
+	if silent {
+		slog.Debug("prompt suggestion: dropped after a NO_REPLY turn", "session", sessionKey)
 		return
 	}
 	ps, ok := p.(PromptSuggestionSender)
@@ -5722,7 +5741,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				p := state.platform
 				replyCtx := state.replyCtx
 				state.mu.Unlock()
-				e.offerPromptSuggestion(p, state.suggestionReplyCtx(replyCtx), sessionKey, event.Content)
+				e.offerPromptSuggestion(p, state, replyCtx, sessionKey, event.Content)
 				continue
 			}
 
@@ -5772,6 +5791,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			case EventResult:
 				state.mu.Lock()
 				state.resultReplyCtx = replyCtx
+				state.resultSilent = false
 				state.mu.Unlock()
 				// Prefer the full accumulated text over event.Content, which only
 				// contains the last assistant segment. Unlike the foreground reader
@@ -5801,6 +5821,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				// Background turns must honor NO_REPLY too: a bare marker
 				// means nothing is delivered, a trailing marker is stripped.
 				outbound, silent := resolveUnsolicitedReply(fullResponse)
+				if silent {
+					state.markResultSilent()
+				}
 				if outbound != "" {
 					for _, chunk := range SplitMessageCodeFenceAware(outbound, maxPlatformMessageLen) {
 						e.send(p, replyCtx, chunk)
@@ -6276,7 +6299,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
 
 		case EventPromptSuggestion:
-			e.offerPromptSuggestion(p, state.suggestionReplyCtx(replyCtx), sessionKey, event.Content)
+			e.offerPromptSuggestion(p, state, replyCtx, sessionKey, event.Content)
 
 		case EventHookRejected:
 			// Claude Code emits this between a Stop-hook-rejected draft and its
@@ -6860,6 +6883,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			state.mu.Lock()
 			state.resultReplyCtx = replyCtx
+			state.resultSilent = false
 			state.mu.Unlock()
 			standaloneSilentSegment := pendingSilentSegment != "" &&
 				(event.Content == "" || isSilentReply(event.Content))
@@ -7055,6 +7079,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						cleanResponse = stripped
 					}
 				}
+			}
+
+			if isSilent {
+				state.markResultSilent()
 			}
 
 			if !isSilent && deliveryLabel != "" {

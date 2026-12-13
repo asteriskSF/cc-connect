@@ -18310,6 +18310,13 @@ func (s *scriptedSession) Send(prompt string, _ string, _ []ImageAttachment, _ [
 			s.events <- Event{Type: EventResult, Content: "slow answer", Done: true}
 		case strings.Contains(prompt, "fail"):
 			s.events <- Event{Type: EventError, Error: errors.New("agent failed")}
+		case strings.Contains(prompt, "quiet late"):
+			s.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+			time.Sleep(100 * time.Millisecond)
+			s.events <- Event{Type: EventPromptSuggestion, Content: "say something"}
+		case strings.Contains(prompt, "quiet"):
+			s.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+			s.events <- Event{Type: EventPromptSuggestion, Content: "say something"}
 		case strings.Contains(prompt, "late suggestion"):
 			time.Sleep(150 * time.Millisecond)
 			s.events <- Event{Type: EventResult, Content: "answer, suggestion follows", Done: true}
@@ -18404,6 +18411,91 @@ func TestPromptSuggestionAfterResultReachesPlatform(t *testing.T) {
 		if strings.Contains(sent, "run the tests") {
 			t.Errorf("a suggestion must not be sent as an ordinary reply: %q", sent)
 		}
+	}
+}
+
+// A turn that resolves to NO_REPLY sends nothing, so its prompt suggestion is
+// not offered either, whether it is read in the turn or after it. The next
+// answered turn's suggestion is offered again.
+func TestPromptSuggestionDroppedAfterNoReplyTurn(t *testing.T) {
+	for _, prompt := range []string{"stay quiet", "stay quiet late"} {
+		t.Run(prompt, func(t *testing.T) {
+			p := newTurnSignalPlatform()
+			e := newScriptedEngine(t, p)
+			const key = "test:operator"
+			e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: prompt, MessageID: "m1", ReplyCtx: "ctx-quiet"})
+			waitUntil(t, "the quiet turn to end", func() bool { _, stops := p.counts("ctx-quiet"); return stops == 1 })
+			time.Sleep(250 * time.Millisecond)
+			if got := p.getSuggestions(); len(got) != 0 {
+				t.Fatalf("a NO_REPLY turn must not offer a suggestion, got %v", got)
+			}
+			e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: "please suggest", MessageID: "m2", ReplyCtx: "ctx-next"})
+			waitUntil(t, "the next turn's suggestion", func() bool { return len(p.getSuggestions()) > 0 })
+			if got := p.getSuggestions(); len(got) != 1 || got[0] != "ctx-next|run the tests" {
+				t.Errorf("want the answered turn's suggestion, got %v", got)
+			}
+		})
+	}
+}
+
+// A background turn (read by the unsolicited reader) that resolves to
+// NO_REPLY offers no suggestion; the next answered background turn does.
+func TestPromptSuggestionDroppedAfterNoReplyBackgroundTurn(t *testing.T) {
+	p := newTurnSignalPlatform()
+	s := &scriptedSession{events: make(chan Event, 16)}
+	e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.ReceiveMessage(p, &Message{SessionKey: "test:operator", Platform: p.Name(), UserID: "operator", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-1"})
+	waitUntil(t, "the first turn to end", func() bool { _, stops := p.counts("ctx-1"); return stops == 1 })
+	time.Sleep(100 * time.Millisecond)
+	s.events <- Event{Type: EventText, Content: "NO_REPLY"}
+	s.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+	s.events <- Event{Type: EventPromptSuggestion, Content: "quiet background"}
+	s.events <- Event{Type: EventResult, Content: "background answer", Done: true}
+	s.events <- Event{Type: EventPromptSuggestion, Content: "loud background"}
+	waitUntil(t, "the answered background turn's suggestion", func() bool { return len(p.getSuggestions()) > 0 })
+	time.Sleep(100 * time.Millisecond)
+	if got := p.getSuggestions(); len(got) != 1 || got[0] != "ctx-1|loud background" {
+		t.Errorf("want only the answered background turn's suggestion, got %v", got)
+	}
+}
+
+// queuedSilentSession: the first prompt resolves to NO_REPLY and its
+// suggestion arrives while the queued second turn runs; the second answers.
+type queuedSilentSession struct{ scriptedSession }
+
+func (s *queuedSilentSession) Send(prompt string, _ string, _ []ImageAttachment, _ []FileAttachment) error {
+	go func() {
+		if prompt == "one" {
+			time.Sleep(150 * time.Millisecond)
+			s.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+			time.Sleep(50 * time.Millisecond)
+			s.events <- Event{Type: EventPromptSuggestion, Content: "from one"}
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+		s.events <- Event{Type: EventResult, Content: "two answer", Done: true}
+		s.events <- Event{Type: EventPromptSuggestion, Content: "from two"}
+	}()
+	return nil
+}
+
+// A silent turn's suggestion read while a queued turn runs is still dropped,
+// and the queued turn's own suggestion goes to its room.
+func TestPromptSuggestionDroppedAfterNoReplyWhileQueuedTurnRuns(t *testing.T) {
+	p := newTurnSignalPlatform()
+	s := &queuedSilentSession{scriptedSession{events: make(chan Event, 16)}}
+	e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	const key = "test:operator"
+	e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: "one", MessageID: "m1", ReplyCtx: "ctx-1"})
+	time.Sleep(30 * time.Millisecond)
+	e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: "two", MessageID: "m2", ReplyCtx: "ctx-2"})
+	waitUntil(t, "the queued turn to end", func() bool { _, stops := p.counts("ctx-2"); return stops == 1 })
+	waitUntil(t, "the queued turn's suggestion", func() bool { return len(p.getSuggestions()) > 0 })
+	time.Sleep(100 * time.Millisecond)
+	if got := p.getSuggestions(); len(got) != 1 || got[0] != "ctx-2|from two" {
+		t.Errorf("want only the queued turn's suggestion, got %v", got)
 	}
 }
 
