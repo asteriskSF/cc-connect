@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -180,11 +181,11 @@ func TestRelaySeenFileHoldsIDsOnlyAndIsBounded(t *testing.T) {
 	rs := loadRelaySeen(path)
 	now := time.Now()
 	for i := 1; i < relaySeenMaxEntries; i++ {
-		if reason := rs.record(maxID(i), maxID(i), now.UnixMilli(), now); reason != "" {
+		if reason := rs.record(maxID(i), maxID(i), now.UnixMilli(), now, false); reason != "" {
 			t.Fatalf("entry %d refused before the bound: %s", i, reason)
 		}
 	}
-	if reason := rs.record(maxID(-1), maxID(-1), now.UnixMilli(), now); reason == "" {
+	if reason := rs.record(maxID(-1), maxID(-1), now.UnixMilli(), now, false); reason == "" {
 		t.Errorf("want a relay past the bound refused")
 	}
 	info, err := os.Stat(path)
@@ -277,4 +278,85 @@ func writeSeen(t *testing.T, path string, entries []relaySeenEntry) {
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// An entry is kept until its relay's ts is past 24 hours: until then a copy is a replay, after it
+// the relay itself is too old. There is no moment when it would verify again.
+func TestRelaySeenEntryKeptUntilItsRelayExpires(t *testing.T) {
+	rs := loadRelaySeen(relaySeenPath(t.TempDir(), accSelf))
+	ts := time.Now().Add(-time.Hour)
+	if reason := rs.record("$origin-g1", "$relay-g1", ts.UnixMilli(), ts, false); reason != "" {
+		t.Fatalf("first record refused: %s", reason)
+	}
+	justInside := ts.Add(relayMaxAge - time.Millisecond)
+	if reason := rs.record("$origin-g1", "$relay-g2", ts.UnixMilli(), justInside, false); !strings.Contains(reason, "replay") {
+		t.Errorf("want a copy just inside 24 hours flagged as a replay, got %q", reason)
+	}
+	justPast := ts.Add(relayMaxAge + time.Millisecond)
+	if reason := relayTimeReason(ts.UnixMilli(), justPast); !strings.Contains(reason, "too old") {
+		t.Errorf("want the relay refused as too old once its entry can expire, got %q", reason)
+	}
+}
+
+// The same relay event is not a replay only when the durable inbox dispatches it again; any other
+// second delivery of it is.
+func TestRelaySameEventOutsideInboxReplayIsReplay(t *testing.T) {
+	k := newRelayKit(t)
+	p, _ := relayPlatform(t, k, t.TempDir())
+	raw := k.signedRelay(accOperator, "ship the fix today", "$origin-h1", time.Now())
+	if got := p.renderRelay(raw, string(accOther), accSelf, "$relay-h1"); strings.Contains(got, "UNVERIFIED") {
+		t.Fatalf("want the first delivery verified, got %q", got)
+	}
+	if got := p.renderRelay(raw, string(accOther), accSelf, "$relay-h1"); !strings.Contains(got, "UNVERIFIED") || !strings.Contains(got, "replay") {
+		t.Errorf("want the same event delivered again outside an inbox replay flagged, got %q", got)
+	}
+}
+
+// A record that cannot be read or saved refuses relays rather than forget what it has seen.
+func TestRelaySeenFailsClosed(t *testing.T) {
+	k := newRelayKit(t)
+	for name, content := range map[string]string{"garbage": "{not json", "empty": "", "null": "null"} {
+		t.Run("unreadable "+name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			if err := os.WriteFile(relaySeenPath(dataDir, accSelf), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p, rec := relayPlatform(t, k, dataDir)
+			deliverRelay(t, p, k, "ship the fix today", "$origin-i1", time.Now())
+			if got := rec.all(); len(got) != 1 || !strings.Contains(got[0].Content, "UNVERIFIED") {
+				t.Errorf("want a relay refused while the record is unreadable, got %v", contents(got))
+			}
+		})
+	}
+	t.Run("cannot save", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root writes into a read-only folder")
+		}
+		dataDir := filepath.Join(t.TempDir(), "read-only")
+		if err := os.Mkdir(dataDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dataDir, 0o700) })
+		p, rec := relayPlatform(t, k, dataDir)
+		deliverRelay(t, p, k, "ship the fix today", "$origin-i2", time.Now())
+		deliverRelay(t, p, k, "ship the fix today", "$origin-i2", time.Now())
+		got := rec.all()
+		if len(got) != 2 || !strings.Contains(got[0].Content, "UNVERIFIED") || !strings.Contains(got[1].Content, "replay") {
+			t.Errorf("want an unsaved relay refused and still remembered this run, got %v", contents(got))
+		}
+	})
+	t.Run("no bot ID yet", func(t *testing.T) {
+		dataDir := t.TempDir()
+		p, _ := relayPlatform(t, k, dataDir)
+		if rs := p.relaySeenRecord(""); rs != nil {
+			t.Errorf("want no record, so no relay verifies, before the bot's ID names its file; got one at %q", rs.path)
+		}
+		raw := k.signedRelay(accOperator, "ship the fix today", "$origin-i3", time.Now())
+		if got := p.renderRelay(raw, string(accOther), accSelf, "$relay-i3"); strings.Contains(got, "UNVERIFIED") {
+			t.Errorf("want the record opened from cc_data_dir once the ID is known, got %q", got)
+		}
+		if _, err := os.Stat(relaySeenPath(dataDir, accSelf)); err != nil {
+			t.Errorf("want the record saved in cc_data_dir: %v", err)
+		}
+	})
 }

@@ -69,13 +69,18 @@ func loadRelaySeen(path string) *relaySeen {
 	if errors.Is(err, os.ErrNotExist) {
 		return rs
 	}
-	if err == nil && len(b) > 0 {
+	if err == nil {
+		// The record is written whole by rename, so an empty file or "null"
+		// is damage, not an empty record.
 		err = json.Unmarshal(b, &rs.entries)
+		if err == nil && rs.entries == nil {
+			err = errors.New("no entry list")
+		}
 	}
 	if err != nil {
 		rs.broken = fmt.Errorf("matrix: read seen-relay record: %w", err)
 		rs.entries = nil
-		slog.Error("matrix: the seen-relay record cannot be read; every relay is refused until it is fixed or removed",
+		slog.Error("matrix: the seen-relay record cannot be read; every relay is refused until it is fixed or removed and the connector restarted",
 			"path", path, "error", err)
 	}
 	return rs
@@ -118,10 +123,11 @@ func validEventID(s string) bool {
 
 // record notes the verified relay of origin, delivered by event evt with
 // payload time ts, and returns "" — or the reason to refuse it: origin was
-// relayed before by another event (a replay), the record is full or broken,
-// or the entry could not be saved. The same event again (the durable inbox
-// dispatching an interrupted turn after a restart) is not a replay.
-func (rs *relaySeen) record(origin, evt string, ts int64, now time.Time) string {
+// relayed before (a replay), the record is full or broken, or the entry
+// could not be saved. redelivery is true when the durable inbox dispatches
+// evt again after a restart interrupted its turn: the same event then is not
+// a replay.
+func (rs *relaySeen) record(origin, evt string, ts int64, now time.Time, redelivery bool) string {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if rs.broken != nil {
@@ -136,7 +142,7 @@ func (rs *relaySeen) record(origin, evt string, ts int64, now time.Time) string 
 	rs.entries = kept
 	for _, e := range rs.entries {
 		if e.Origin == origin {
-			if evt != "" && e.Event == evt {
+			if redelivery && evt != "" && e.Event == evt {
 				return ""
 			}
 			return "this message was already relayed to you once (replay)"
@@ -165,14 +171,18 @@ func (rs *relaySeen) record(origin, evt string, ts int64, now time.Time) string 
 }
 
 // relaySeenRecord opens the bot's seen-relay record once, from cc_data_dir
-// when set.
+// when set. It returns nil while the bot's ID, which names the file, is not
+// known.
 func (p *Platform) relaySeenRecord(self id.UserID) *relaySeen {
 	s := p.operatorRun
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.relaySeen == nil {
 		path := ""
-		if p.ccDataDir != "" && self != "" {
+		if p.ccDataDir != "" {
+			if self == "" {
+				return nil
+			}
 			path = relaySeenPath(p.ccDataDir, self)
 		}
 		s.relaySeen = loadRelaySeen(path)

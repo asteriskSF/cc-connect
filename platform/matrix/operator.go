@@ -476,7 +476,11 @@ func (p *Platform) checkRelay(signed, sigB64 string, r *relayPayload, sender str
 	if !validEventID(carrier) {
 		carrier = "" // never matches, so a second delivery is still a replay
 	}
-	return p.relaySeenRecord(self).record(r.OriginEvent, carrier, r.TS, now)
+	rs := p.relaySeenRecord(self)
+	if rs == nil {
+		return "the bot's own ID is not known yet"
+	}
+	return rs.record(r.OriginEvent, carrier, r.TS, now, p.awaitingReplay(evtID))
 }
 
 func loadRelayKey(dir, name string) (ed25519.PublicKey, error) {
