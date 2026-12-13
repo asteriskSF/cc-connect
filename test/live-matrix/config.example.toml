@@ -1,0 +1,49 @@
+# Private run config for test/live-matrix/run.sh. Copy it OUTSIDE the repo,
+# fill in the placeholders, chmod 600, and name it with LIVE_MATRIX_CONFIG.
+# Never commit a filled-in copy: the fork is public.
+
+# Client-server API URL of the homeserver (the bridge and Element both use it).
+homeserver = "<http://homeserver.example.org:8008>"
+
+# File holding the homeserver's registration token. It is read in place to
+# register the two throwaway accounts, and never printed, logged or copied.
+registration_token_file = "<path to the registration token file>"
+
+# Optional: the program the bridge runs for the operator's /fork <name>. It must
+# create the fork's account, invite the operator to a direct room with it and
+# start its bridge; it owns that account and process. Without it, steps 7 and 8
+# are SKIPPED.
+# fork_command = "<path to the fork program>"
+
+# The settings below are copied into the throwaway bridge's config. Use the
+# option names of the bridge you want to check. The harness sets the identity
+# (homeserver, access_token, user_id), require_member (its operator account),
+# fork_command, data_dir and work_dir itself.
+
+[project]           # copied into [[projects]]
+reset_on_idle_mins = 0
+disabled_commands = ["shell", "dir", "restart", "upgrade", "cron", "commands", "workspace"]
+
+[display]
+tool_messages = false
+thinking_messages = false
+
+[agent]
+type = "claudecode"
+
+[agent.options]     # copied into [projects.agent.options]
+mode = "auto"
+cmd = "claude --prompt-suggestions"   # step 5 needs prompt suggestions
+# append_system_prompt = "<your agents' standing instructions>"
+
+[agent.options.env]
+# CLAUDE_CONFIG_DIR = "<path to the Claude config folder>"
+
+[platform]          # copied into the Matrix [projects.platforms.options]
+prompt_suggestions = true
+allow_from = "*"
+auto_join = true
+share_session_in_channel = true
+single_session = true
+listen_all = true
+agent_turn_limit = 6

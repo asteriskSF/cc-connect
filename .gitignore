@@ -72,6 +72,10 @@ web/tsconfig.tsbuildinfo
 # Testing & temporary files
 # ============================================================================
 test/
+# ...except the opt-in Matrix live check (test/live-matrix/README.md)
+!/test/
+/test/*
+!/test/live-matrix/
 scripts/
 tmp/
 temp/

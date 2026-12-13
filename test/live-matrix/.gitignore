@@ -1,0 +1,4 @@
+node_modules/
+report/
+# the root .gitignore ignores lock files; this one pins Playwright and Chromium
+!package-lock.json

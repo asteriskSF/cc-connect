@@ -1,0 +1,17 @@
+{
+  "name": "cc-connect-live-matrix",
+  "private": true,
+  "description": "Opt-in live check of the Matrix bridge: drives Element Web headless and writes a screenshot report.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test unit/*.test.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.66.0",
+    "sirv": "3.0.2",
+    "smol-toml": "1.9.1"
+  }
+}
