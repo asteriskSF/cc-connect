@@ -85,6 +85,9 @@ func TestRelayReplayAfterRestartFlagged(t *testing.T) {
 	_ = p1.Stop()
 
 	_, rec2 := startRelayConnector(t, hs, dataDir, k)
+	// p1's last /sync can still be waiting in hs after Stop and would take the next batch; it
+	// returns within 100 ms, so two syncs of the new connector outlast it.
+	waitSyncs(hs, 2, 5*time.Second)
 	pushRelay(hs, k, "$relay-again", "ship the fix today", "$origin-a1")
 	again := waitFor(rec2, 1, 5*time.Second)
 	if len(again) != 1 || !strings.Contains(again[0].Content, "UNVERIFIED") || !strings.Contains(again[0].Content, "replay") {
