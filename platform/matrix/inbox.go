@@ -173,6 +173,11 @@ func writeFileAtomic(path string, data []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	// The rename changes the folder; until the folder is synced, a power loss
+	// can bring back the previous file.
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync folder after rename: %w", err)
+	}
 	return nil
 }
 
