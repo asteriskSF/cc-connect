@@ -1028,4 +1028,5 @@ var (
 	_ core.PromptSuggestionSender    = (*Platform)(nil)
 	_ core.LocalizerAware            = (*Platform)(nil)
 	_ core.TurnAbortNotifier         = (*Platform)(nil)
+	_ core.MessageConsumedNotifier   = (*Platform)(nil)
 )

@@ -3287,12 +3287,15 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 	questionContent := content
 	content, userInputHandled = e.handleAsyncUserInput(p, msg, content, interactiveKey, sessions)
 	if userInputHandled {
+		// An answer to a question the agent asked, used without a turn.
+		notifyMessageConsumed(p, msg.ReplyCtx)
 		return
 	}
 	if content != questionContent {
 		msg.Content = content
 	}
 	if e.handlePendingPermission(p, msg, content, interactiveKey) {
+		notifyMessageConsumed(p, msg.ReplyCtx)
 		return
 	}
 
@@ -3333,6 +3336,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 	}
 
 	if e.discardStaleUserMessageIfNeeded(interactiveKey, msg) {
+		notifyMessageConsumed(p, msg.ReplyCtx)
 		return
 	}
 
@@ -3624,11 +3628,13 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
 		snap := userMessageWatermarkSnapshotLocked(state)
 		e.logStaleUserMessageDropped("reject_before_queue", msg, interactiveKey, snap)
+		notifyMessageConsumed(p, msg.ReplyCtx)
 		return true
 	}
 	if len(state.pendingMessages) >= e.maxQueuedMessages {
 		depth := len(state.pendingMessages)
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgQueueFull), depth))
+		notifyMessageConsumed(p, msg.ReplyCtx)
 		return true // handled: queue-full reply sent
 	}
 	state.pendingMessages = append(state.pendingMessages, queuedMessage{
@@ -5499,6 +5505,22 @@ func notifyTurnAborted(p Platform, replyCtx any) {
 	}
 }
 
+// notifyMessageConsumed tells a platform that keeps messages until their turn
+// ends (MessageConsumedNotifier) that the message for replyCtx was used or
+// refused without a turn and will never be dispatched.
+func notifyMessageConsumed(p Platform, replyCtx any) {
+	if mcn, ok := p.(MessageConsumedNotifier); ok {
+		mcn.MessageConsumed(replyCtx)
+	}
+}
+
+// notifyQueuedConsumed reports each dropped queued message as consumed.
+func notifyQueuedConsumed(dropped []queuedMessage) {
+	for _, q := range dropped {
+		notifyMessageConsumed(q.platform, q.replyCtx)
+	}
+}
+
 // suggestionReplyCtx is where a prompt suggestion belongs: the reply context
 // of the turn whose result it follows, else fallback. silent reports that
 // that turn resolved to NO_REPLY.
@@ -6163,7 +6185,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					stopTyping = nil
 				}
 				userMsg, _ := e.agentErrorReply(err)
-				e.notifyDroppedQueuedMessagesWithText(state, userMsg)
+				if state.agentSession == nil || !state.agentSession.Alive() {
+					e.notifyQueuedDroppedByAgentExit(state, userMsg)
+				} else {
+					e.notifyDroppedQueuedMessagesWithText(state, userMsg)
+				}
 				if state.agentSession == nil || !state.agentSession.Alive() {
 					e.cleanupInteractiveState(sessionKey, state)
 				}
@@ -7389,15 +7415,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Check for queued messages — if present, continue the event loop
 			// for the next turn instead of returning.
 			state.mu.Lock()
-			droppedStale := 0
+			var droppedStale []queuedMessage
 			for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+				droppedStale = append(droppedStale, state.pendingMessages[0])
 				state.pendingMessages = state.pendingMessages[1:]
-				droppedStale++
 			}
-			if droppedStale > 0 {
+			if len(droppedStale) > 0 {
 				slog.Info("dropped stale queued user messages after completed turn",
 					"session", sessionKey,
-					"dropped", droppedStale,
+					"dropped", len(droppedStale),
 				)
 			}
 			if len(state.pendingMessages) > 0 {
@@ -7411,6 +7437,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.silentEmpty = queued.silentEmpty
 				state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 				state.mu.Unlock()
+				notifyQueuedConsumed(droppedStale)
 
 				// Stop the previous turn's typing indicator
 				if stopTyping != nil {
@@ -7532,6 +7559,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				continue
 			}
 			state.mu.Unlock()
+			notifyQueuedConsumed(droppedStale)
 
 			if pendingSend != nil {
 				if err := <-pendingSend; err != nil {
@@ -7721,12 +7749,33 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 }
 
 func (e *Engine) notifyDroppedQueuedMessagesWithText(state *interactiveState, text string) {
+	e.dropQueuedMessages(state, text, true)
+}
+
+// notifyQueuedDroppedByAgentExit is notifyDroppedQueuedMessages for a queue
+// dropped because the agent process exited. Like the turn ahead of them
+// (TurnAbortNotifier), those messages are not reported consumed: the exit may
+// be a service restart, and a platform that keeps messages for replay must
+// keep them.
+func (e *Engine) notifyQueuedDroppedByAgentExit(state *interactiveState, text string) {
+	e.dropQueuedMessages(state, text, false)
+}
+
+// dropQueuedMessages empties the queue and sends text to each queued
+// message's sender. With consumed, each is also reported through
+// MessageConsumedNotifier, except while the engine is stopping: a shutdown
+// that drops the queue must not make a platform forget messages it would
+// otherwise deliver again after the restart.
+func (e *Engine) dropQueuedMessages(state *interactiveState, text string, consumed bool) {
 	state.mu.Lock()
 	remaining := state.pendingMessages
 	state.pendingMessages = nil
 	state.mu.Unlock()
 	for _, q := range remaining {
 		e.send(q.platform, q.replyCtx, text)
+		if consumed && e.ctx.Err() == nil {
+			notifyMessageConsumed(q.platform, q.replyCtx)
+		}
 	}
 }
 
@@ -7765,20 +7814,21 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			state.mu.Unlock()
 			return true
 		}
-		droppedStale := 0
+		var droppedStale []queuedMessage
 		for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+			droppedStale = append(droppedStale, state.pendingMessages[0])
 			state.pendingMessages = state.pendingMessages[1:]
-			droppedStale++
 		}
-		if droppedStale > 0 {
+		if len(droppedStale) > 0 {
 			slog.Info("dropped stale queued user messages while draining",
 				"session", sessionKey,
-				"dropped", droppedStale,
+				"dropped", len(droppedStale),
 			)
 		}
 		if len(state.pendingMessages) == 0 {
 			// Re-check from the top so a deferred restart is not skipped.
 			state.mu.Unlock()
+			notifyQueuedConsumed(droppedStale)
 			continue
 		}
 		queued := state.pendingMessages[0]
@@ -7790,6 +7840,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.silentEmpty = queued.silentEmpty
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 		state.mu.Unlock()
+		notifyQueuedConsumed(droppedStale)
 
 		e.i18n.DetectAndSet(queued.content)
 		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
@@ -12212,6 +12263,9 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 		case event, ok = <-events:
 			if !ok {
 				logCompletion("eof")
+				// Drop the queue as an agent exit before cleanup, which would
+				// otherwise drop it as a session reset.
+				e.notifyQueuedDroppedByAgentExit(state, fmt.Sprintf(e.i18n.T(MsgError), fmt.Errorf("agent process exited during compress")))
 				e.cleanupInteractiveState(sessionKey, state)
 				if !auto {
 					if len(textParts) > 0 {
@@ -12220,7 +12274,6 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 						e.reply(p, replyCtx, e.i18n.T(MsgCompressDone))
 					}
 				}
-				e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent process exited during compress"))
 				return
 			}
 		case <-idleCh:
@@ -12297,7 +12350,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 			// Only drop queued messages if the agent is dead; some agents
 			// emit per-turn EventError while staying alive.
 			if !state.agentSession.Alive() {
-				e.notifyDroppedQueuedMessages(state, event.Error)
+				e.notifyQueuedDroppedByAgentExit(state, fmt.Sprintf(e.i18n.T(MsgError), event.Error))
 			} else {
 				// Agent survived — try to process queued messages.
 				e.drainQueuedMessagesAfterCompress(state, session, sessions, sessionKey, unlocked, lockGen)

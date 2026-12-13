@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+
+	"maunium.net/go/mautrix/id"
 )
 
 // heldAgent's session takes every prompt and never answers, so a turn stays
@@ -159,5 +161,103 @@ func shutdownWithTurnInFlight(t *testing.T, order shutdownOrder) {
 	again := rec.all()
 	if len(again) != 1 || again[0].MessageID != string(evtID) {
 		t.Errorf("want the interrupted message dispatched again exactly once after restart, got %v", contents(again))
+	}
+}
+
+// answeringSession is a heldSession that reports each permission answer.
+type answeringSession struct {
+	*heldSession
+	answered chan core.PermissionResult
+}
+
+func (s *answeringSession) RespondPermission(_ string, r core.PermissionResult) error {
+	s.answered <- r
+	return nil
+}
+
+type answeringAgent struct{ session *answeringSession }
+
+func (a *answeringAgent) Name() string { return "answering" }
+func (a *answeringAgent) StartSession(_ context.Context, _ string) (core.AgentSession, error) {
+	return a.session, nil
+}
+func (a *answeringAgent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
+	return nil, nil
+}
+func (a *answeringAgent) Stop() error { return nil }
+
+// A permission answer ("allow") is used by the engine without starting a
+// turn. It must leave the durable inbox at once: after a restart only the
+// message whose turn was cut short is dispatched again, never the answer.
+func TestInboxPermissionAnswerNotReplayed(t *testing.T) {
+	hs := newFakeHS(t)
+	accRooms(hs)
+	dataDir := t.TempDir()
+
+	pl, err := New(map[string]any{
+		"homeserver": hs.srv.URL, "access_token": "test-token", "user_id": string(accSelf),
+		"require_member": string(accOperator), "cc_data_dir": dataDir, "auto_verify": false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &answeringSession{heldSession: newHeldSession(), answered: make(chan core.PermissionResult, 1)}
+	engine := core.NewEngine("permission-test", &answeringAgent{session: session}, []core.Platform{pl}, "", core.LangEnglish)
+	if err := engine.Start(); err != nil {
+		t.Fatalf("engine start: %v", err)
+	}
+	stopped := false
+	t.Cleanup(func() {
+		if !stopped {
+			_ = engine.Stop()
+		}
+	})
+
+	taskID := pushMessage(hs, roomDM, accOperator, "write the file")
+	select {
+	case <-session.sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the message never reached the agent")
+	}
+	session.events <- core.Event{Type: core.EventPermissionRequest, RequestID: "req-1", ToolName: "Write",
+		ToolInput: "notes.txt", ToolInputRaw: map[string]any{"file_path": "notes.txt"}}
+
+	allowID := pushMessage(hs, roomDM, accOperator, "allow")
+	select {
+	case r := <-session.answered:
+		if r.Behavior != "allow" {
+			t.Fatalf("want the permission allowed, got %q", r.Behavior)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the permission answer never reached the agent")
+	}
+	journal := func() []id.EventID {
+		in, _ := loadInbox(inboxPath(dataDir, accSelf))
+		var ids []id.EventID
+		for _, e := range in.entries {
+			ids = append(ids, e.Event)
+		}
+		return ids
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(journal()) != 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := journal(); len(got) != 1 || got[0] != taskID {
+		t.Fatalf("want only the in-flight task journalled (not the answer %s), got %v", allowID, got)
+	}
+
+	if err := engine.Stop(); err != nil {
+		t.Fatalf("engine stop: %v", err)
+	}
+	stopped = true
+	time.Sleep(300 * time.Millisecond) // let the interrupted turn run its deferred stop
+
+	_, rec := startWith(t, hs, dataDir)
+	waitFor(rec, 1, 3*time.Second)
+	time.Sleep(300 * time.Millisecond)
+	again := rec.all()
+	if len(again) != 1 || again[0].MessageID != string(taskID) {
+		t.Errorf("want only the interrupted task dispatched after restart, got %v", contents(again))
 	}
 }

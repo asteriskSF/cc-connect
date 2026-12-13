@@ -139,3 +139,27 @@ func TestInboxReplayWhenFirstSyncCarriesTheMessage(t *testing.T) {
 		t.Fatalf("want the interrupted message dispatched exactly once, got %v", contents(got))
 	}
 }
+
+// A message the engine reports consumed leaves the journal, unless the
+// connector is stopping: then it is kept for the next start, as a turn cut
+// short by the shutdown is.
+func TestInboxConsumedMessageLeavesJournalUnlessStopping(t *testing.T) {
+	p, _ := inboxPlatform(t, accSelf, t.TempDir())
+	used := replyContext{roomID: roomDM, messageID: "$used"}
+	kept := replyContext{roomID: roomDM, messageID: "$kept"}
+	p.journalAndDispatch(&core.Message{Content: "allow", ReplyCtx: used})
+	p.journalAndDispatch(&core.Message{Content: "queued", ReplyCtx: kept})
+
+	p.MessageConsumed(used)
+	if got := journalled(p); len(got) != 1 || got[0] != kept.messageID {
+		t.Fatalf("want the consumed message out of the journal, got %v", got)
+	}
+
+	p.mu.Lock()
+	p.stopping = true
+	p.mu.Unlock()
+	p.MessageConsumed(kept)
+	if got := journalled(p); len(got) != 1 || got[0] != kept.messageID {
+		t.Errorf("a message reported consumed during shutdown must stay journalled, got %v", got)
+	}
+}
