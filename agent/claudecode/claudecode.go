@@ -39,6 +39,7 @@ type Agent struct {
 	workDir             string
 	cmd                 string   // CLI binary name (default: "claude")
 	cliExtraArgs        []string // extra args parsed from cmd (e.g. ["code", "-t", "foo"])
+	promptSuggestions   bool     // prompt_suggestions: start claude with --prompt-suggestions
 	configEnv           []string // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
 	cmdArgsFlag         string   // if set, claude args are passed as a single string via this flag (e.g. "-a")
 	model               string
@@ -144,6 +145,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		return nil, fmt.Errorf("claudecode: work_dir %q does not exist", workDir)
 	}
 	cmd, cliExtraArgs := core.ParseCmdOpts(opts, "claude")
+	promptSuggestions, _ := opts["prompt_suggestions"].(bool)
 	cmdArgsFlag, _ := opts["cmd_args_flag"].(string)
 	if cmdArgsFlag == "" {
 		if v, ok := opts["cli_args_flag"].(string); ok && v != "" {
@@ -311,6 +313,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		workDir:             workDir,
 		cmd:                 cmd,
 		cliExtraArgs:        cliExtraArgs,
+		promptSuggestions:   promptSuggestions,
 		cmdArgsFlag:         cmdArgsFlag,
 		model:               model,
 		reasoningEffort:     normalizeEffort(reasoningEffort),
@@ -605,7 +608,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	lang := a.lang
 	a.mu.Unlock()
 
-	return newClaudeSession(ctx, workDir, a.cmd, a.cliExtraArgs, a.cmdArgsFlag, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt, tools, disTools, pluginDirs, extraEnv, platformPrompt, a.spawnOpts, maxTok, ctxWin, a.ccDataDir, lang, toolResultMaxLen)
+	return newClaudeSession(ctx, workDir, a.cmd, a.cliExtraArgs, a.cmdArgsFlag, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt, tools, disTools, pluginDirs, extraEnv, platformPrompt, a.spawnOpts, maxTok, ctxWin, a.ccDataDir, lang, a.promptSuggestions, toolResultMaxLen)
 }
 
 func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
@@ -1005,6 +1008,9 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if len(a.pluginDirs) > 0 {
 		opts["plugin_dir"] = stringsToAny(a.pluginDirs)
+	}
+	if a.promptSuggestions {
+		opts["prompt_suggestions"] = true
 	}
 	return opts
 }

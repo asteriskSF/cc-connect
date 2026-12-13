@@ -18244,3 +18244,447 @@ func TestCmdCurrent_UsesNativeSummaryForCurrentAgentSession(t *testing.T) {
 		t.Fatalf("/list item count = %d, want %d\n%s", got, len(nativeSessions), p.sent[0])
 	}
 }
+
+// ── Turn-end signal and prompt suggestions (cc-conn-matrix) ──────────────
+
+// turnSignalPlatform records, per reply context, how often the typing
+// indicator started and stopped, and the prompt suggestions it was offered.
+type turnSignalPlatform struct {
+	stubPlatformEngine
+	sigMu       sync.Mutex
+	starts      map[any]int
+	stops       map[any]int
+	suggestions []string // "<replyCtx>|<text>"
+}
+
+func newTurnSignalPlatform() *turnSignalPlatform {
+	return &turnSignalPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, starts: map[any]int{}, stops: map[any]int{}}
+}
+
+func (p *turnSignalPlatform) StartTyping(_ context.Context, replyCtx any) func() {
+	p.sigMu.Lock()
+	p.starts[replyCtx]++
+	p.sigMu.Unlock()
+	return func() {
+		p.sigMu.Lock()
+		p.stops[replyCtx]++
+		p.sigMu.Unlock()
+	}
+}
+
+func (p *turnSignalPlatform) SendPromptSuggestion(_ context.Context, replyCtx any, text string) error {
+	p.sigMu.Lock()
+	p.suggestions = append(p.suggestions, fmt.Sprintf("%v|%s", replyCtx, text))
+	p.sigMu.Unlock()
+	return nil
+}
+
+func (p *turnSignalPlatform) counts(replyCtx any) (int, int) {
+	p.sigMu.Lock()
+	defer p.sigMu.Unlock()
+	return p.starts[replyCtx], p.stops[replyCtx]
+}
+
+func (p *turnSignalPlatform) getSuggestions() []string {
+	p.sigMu.Lock()
+	defer p.sigMu.Unlock()
+	return append([]string(nil), p.suggestions...)
+}
+
+// scriptedSession answers each prompt by its content: "slow" holds the turn
+// for a while, "fail" ends it with an error, "suggest" adds a prompt
+// suggestion after the result; anything else gets a plain result.
+type scriptedSession struct {
+	events chan Event
+	closed atomic.Bool
+	turnMu sync.Mutex // like the CLI, one prompt is answered at a time, in order
+}
+
+func (s *scriptedSession) Send(prompt string, _ string, _ []ImageAttachment, _ []FileAttachment) error {
+	s.turnMu.Lock()
+	go func() {
+		defer s.turnMu.Unlock()
+		switch {
+		case strings.Contains(prompt, "slow"):
+			time.Sleep(300 * time.Millisecond)
+			s.events <- Event{Type: EventResult, Content: "slow answer", Done: true}
+		case strings.Contains(prompt, "fail"):
+			s.events <- Event{Type: EventError, Error: errors.New("agent failed")}
+		case strings.Contains(prompt, "quiet late"):
+			s.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+			time.Sleep(100 * time.Millisecond)
+			s.events <- Event{Type: EventPromptSuggestion, Content: "say something"}
+		case strings.Contains(prompt, "quiet"):
+			s.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+			s.events <- Event{Type: EventPromptSuggestion, Content: "say something"}
+		case strings.Contains(prompt, "late suggestion"):
+			time.Sleep(150 * time.Millisecond)
+			s.events <- Event{Type: EventResult, Content: "answer, suggestion follows", Done: true}
+			time.Sleep(50 * time.Millisecond)
+			s.events <- Event{Type: EventPromptSuggestion, Content: "check the logs"}
+		case strings.Contains(prompt, "suggest"):
+			s.events <- Event{Type: EventResult, Content: "answer with a suggestion", Done: true}
+			s.events <- Event{Type: EventPromptSuggestion, Content: "run the tests"}
+		default:
+			s.events <- Event{Type: EventResult, Content: "answer", Done: true}
+		}
+	}()
+	return nil
+}
+func (s *scriptedSession) RespondPermission(_ string, _ PermissionResult) error { return nil }
+func (s *scriptedSession) Events() <-chan Event                                 { return s.events }
+func (s *scriptedSession) CurrentSessionID() string                             { return "scripted" }
+func (s *scriptedSession) Alive() bool                                          { return !s.closed.Load() }
+func (s *scriptedSession) Close() error                                         { s.closed.Store(true); return nil }
+
+func newScriptedEngine(t *testing.T, p Platform) *Engine {
+	t.Helper()
+	s := &scriptedSession{events: make(chan Event, 16)}
+	e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	return e
+}
+
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// AC18: the engine calls the typing indicator's stop function exactly once
+// per dispatched message, on a direct turn, a queued turn and an error turn.
+// The Matrix connector's durable inbox removes a message when it is called.
+func TestTypingStopOncePerMessage(t *testing.T) {
+	p := newTurnSignalPlatform()
+	e := newScriptedEngine(t, p)
+	const key = "test:operator"
+	send := func(ctx, content string) {
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: content, MessageID: ctx, ReplyCtx: ctx})
+	}
+	stoppedOnce := func(ctx string) func() bool {
+		return func() bool { _, stops := p.counts(ctx); return stops >= 1 }
+	}
+
+	// direct turn
+	send("ctx-direct", "hello")
+	waitUntil(t, "the direct turn to end", stoppedOnce("ctx-direct"))
+
+	// a queued turn behind a slow one
+	send("ctx-slow", "slow task")
+	waitUntil(t, "the slow turn to start", func() bool { starts, _ := p.counts("ctx-slow"); return starts == 1 })
+	send("ctx-queued", "queued follow-up")
+	waitUntil(t, "the slow turn to end", stoppedOnce("ctx-slow"))
+	waitUntil(t, "the queued turn to end", stoppedOnce("ctx-queued"))
+
+	// error turn
+	send("ctx-error", "fail now")
+	waitUntil(t, "the error turn to end", stoppedOnce("ctx-error"))
+
+	time.Sleep(200 * time.Millisecond) // a late second stop would show here
+	for _, ctx := range []string{"ctx-direct", "ctx-slow", "ctx-queued", "ctx-error"} {
+		if starts, stops := p.counts(ctx); starts != 1 || stops != 1 {
+			t.Errorf("%s: typing started %d and stopped %d times, want 1 and 1", ctx, starts, stops)
+		}
+	}
+}
+
+// AC8: a prompt suggestion the agent emits after the result reaches a
+// platform with the capability, with that turn's reply context.
+func TestPromptSuggestionAfterResultReachesPlatform(t *testing.T) {
+	p := newTurnSignalPlatform()
+	e := newScriptedEngine(t, p)
+	const key = "test:operator"
+	e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-first"})
+	waitUntil(t, "the first turn to end", func() bool { _, stops := p.counts("ctx-first"); return stops == 1 })
+	e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: "please suggest", MessageID: "m2", ReplyCtx: "ctx-meeting"})
+	waitUntil(t, "the suggestion", func() bool { return len(p.getSuggestions()) > 0 })
+	time.Sleep(100 * time.Millisecond)
+	if got := p.getSuggestions(); len(got) != 1 || got[0] != "ctx-meeting|run the tests" {
+		t.Errorf("want one suggestion with the suggesting turn's reply context, got %v", got)
+	}
+	for _, sent := range p.getSent() {
+		if strings.Contains(sent, "run the tests") {
+			t.Errorf("a suggestion must not be sent as an ordinary reply: %q", sent)
+		}
+	}
+}
+
+// A turn that resolves to NO_REPLY sends nothing, so its prompt suggestion is
+// not offered either, whether it is read in the turn or after it. The next
+// answered turn's suggestion is offered again.
+func TestPromptSuggestionDroppedAfterNoReplyTurn(t *testing.T) {
+	for _, prompt := range []string{"stay quiet", "stay quiet late"} {
+		t.Run(prompt, func(t *testing.T) {
+			p := newTurnSignalPlatform()
+			e := newScriptedEngine(t, p)
+			const key = "test:operator"
+			e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: prompt, MessageID: "m1", ReplyCtx: "ctx-quiet"})
+			waitUntil(t, "the quiet turn to end", func() bool { _, stops := p.counts("ctx-quiet"); return stops == 1 })
+			time.Sleep(250 * time.Millisecond)
+			if got := p.getSuggestions(); len(got) != 0 {
+				t.Fatalf("a NO_REPLY turn must not offer a suggestion, got %v", got)
+			}
+			e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: "please suggest", MessageID: "m2", ReplyCtx: "ctx-next"})
+			waitUntil(t, "the next turn's suggestion", func() bool { return len(p.getSuggestions()) > 0 })
+			if got := p.getSuggestions(); len(got) != 1 || got[0] != "ctx-next|run the tests" {
+				t.Errorf("want the answered turn's suggestion, got %v", got)
+			}
+		})
+	}
+}
+
+// A background turn (read by the unsolicited reader) that resolves to
+// NO_REPLY offers no suggestion; the next answered background turn does.
+func TestPromptSuggestionDroppedAfterNoReplyBackgroundTurn(t *testing.T) {
+	p := newTurnSignalPlatform()
+	s := &scriptedSession{events: make(chan Event, 16)}
+	e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.ReceiveMessage(p, &Message{SessionKey: "test:operator", Platform: p.Name(), UserID: "operator", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-1"})
+	waitUntil(t, "the first turn to end", func() bool { _, stops := p.counts("ctx-1"); return stops == 1 })
+	time.Sleep(100 * time.Millisecond)
+	s.events <- Event{Type: EventText, Content: "NO_REPLY"}
+	s.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+	s.events <- Event{Type: EventPromptSuggestion, Content: "quiet background"}
+	s.events <- Event{Type: EventResult, Content: "background answer", Done: true}
+	s.events <- Event{Type: EventPromptSuggestion, Content: "loud background"}
+	waitUntil(t, "the answered background turn's suggestion", func() bool { return len(p.getSuggestions()) > 0 })
+	time.Sleep(100 * time.Millisecond)
+	if got := p.getSuggestions(); len(got) != 1 || got[0] != "ctx-1|loud background" {
+		t.Errorf("want only the answered background turn's suggestion, got %v", got)
+	}
+}
+
+// queuedSilentSession: the first prompt resolves to NO_REPLY and its
+// suggestion arrives while the queued second turn runs; the second answers.
+type queuedSilentSession struct{ scriptedSession }
+
+func (s *queuedSilentSession) Send(prompt string, _ string, _ []ImageAttachment, _ []FileAttachment) error {
+	go func() {
+		if prompt == "one" {
+			time.Sleep(150 * time.Millisecond)
+			s.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+			time.Sleep(50 * time.Millisecond)
+			s.events <- Event{Type: EventPromptSuggestion, Content: "from one"}
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+		s.events <- Event{Type: EventResult, Content: "two answer", Done: true}
+		s.events <- Event{Type: EventPromptSuggestion, Content: "from two"}
+	}()
+	return nil
+}
+
+// A silent turn's suggestion read while a queued turn runs is still dropped,
+// and the queued turn's own suggestion goes to its room.
+func TestPromptSuggestionDroppedAfterNoReplyWhileQueuedTurnRuns(t *testing.T) {
+	p := newTurnSignalPlatform()
+	s := &queuedSilentSession{scriptedSession{events: make(chan Event, 16)}}
+	e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	const key = "test:operator"
+	e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: "one", MessageID: "m1", ReplyCtx: "ctx-1"})
+	time.Sleep(30 * time.Millisecond)
+	e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: "two", MessageID: "m2", ReplyCtx: "ctx-2"})
+	waitUntil(t, "the queued turn to end", func() bool { _, stops := p.counts("ctx-2"); return stops == 1 })
+	waitUntil(t, "the queued turn's suggestion", func() bool { return len(p.getSuggestions()) > 0 })
+	time.Sleep(100 * time.Millisecond)
+	if got := p.getSuggestions(); len(got) != 1 || got[0] != "ctx-2|from two" {
+		t.Errorf("want only the queued turn's suggestion, got %v", got)
+	}
+}
+
+// A platform without the capability never sees a suggestion, and the turn's
+// answer is delivered as usual.
+func TestPromptSuggestionIgnoredWithoutCapability(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := newScriptedEngine(t, p)
+	e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: p.Name(), UserID: "u", Content: "please suggest", MessageID: "m1", ReplyCtx: "ctx"})
+	waitUntil(t, "the answer", func() bool { return len(p.getSent()) > 0 })
+	time.Sleep(100 * time.Millisecond)
+	for _, sent := range p.getSent() {
+		if strings.Contains(sent, "run the tests") {
+			t.Errorf("a suggestion must not be sent as an ordinary reply: %q", sent)
+		}
+	}
+}
+
+// Regression (review B2): a suggestion read after a queued message took over
+// the turn still goes to the room of the turn it follows.
+func TestPromptSuggestionKeepsItsTurnsReplyCtxWhenAMessageIsQueued(t *testing.T) {
+	p := newTurnSignalPlatform()
+	e := newScriptedEngine(t, p)
+	const key = "test:operator"
+	e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: "late suggestion please", MessageID: "m1", ReplyCtx: "ctx-meeting"})
+	waitUntil(t, "the first turn to start", func() bool { starts, _ := p.counts("ctx-meeting"); return starts == 1 })
+	e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "operator", Content: "next question", MessageID: "m2", ReplyCtx: "ctx-dm"})
+	waitUntil(t, "the suggestion", func() bool { return len(p.getSuggestions()) > 0 })
+	waitUntil(t, "the queued turn to end", func() bool { _, stops := p.counts("ctx-dm"); return stops == 1 })
+	if got := p.getSuggestions(); len(got) != 1 || got[0] != "ctx-meeting|check the logs" {
+		t.Errorf("want the suggestion in the room of the turn it follows, got %v", got)
+	}
+}
+
+// abortRecordingPlatform records, in order, TurnAborted and typing-stop calls.
+type abortRecordingPlatform struct {
+	stubPlatformEngine
+	logMu sync.Mutex
+	log   []string
+}
+
+func (p *abortRecordingPlatform) record(s string) {
+	p.logMu.Lock()
+	p.log = append(p.log, s)
+	p.logMu.Unlock()
+}
+
+func (p *abortRecordingPlatform) getLog() []string {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	return append([]string(nil), p.log...)
+}
+
+func (p *abortRecordingPlatform) StartTyping(_ context.Context, replyCtx any) func() {
+	return func() { p.record(fmt.Sprintf("stop:%v", replyCtx)) }
+}
+
+func (p *abortRecordingPlatform) TurnAborted(replyCtx any) {
+	p.record(fmt.Sprintf("abort:%v", replyCtx))
+}
+
+// holdingSession never answers; Close ends its event stream, as an agent
+// process that exits does.
+type holdingSession struct {
+	events    chan Event
+	sent      chan struct{}
+	sendErr   error
+	closeOnce sync.Once
+	closed    atomic.Bool
+}
+
+func newHoldingSession() *holdingSession {
+	return &holdingSession{events: make(chan Event), sent: make(chan struct{}, 4)}
+}
+
+func (s *holdingSession) Send(string, string, []ImageAttachment, []FileAttachment) error {
+	s.sent <- struct{}{}
+	return s.sendErr
+}
+func (s *holdingSession) RespondPermission(string, PermissionResult) error { return nil }
+func (s *holdingSession) Events() <-chan Event                             { return s.events }
+func (s *holdingSession) CurrentSessionID() string                         { return "holding" }
+func (s *holdingSession) Alive() bool                                      { return !s.closed.Load() }
+func (s *holdingSession) Close() error {
+	s.die(false)
+	return nil
+}
+
+// die ends the session as a killed process does: no longer alive, an
+// optional error event, then the event stream closes.
+func (s *holdingSession) die(withError bool) {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		if withError {
+			s.events <- Event{Type: EventError, Error: errors.New("process killed")}
+		}
+		close(s.events)
+	})
+}
+
+func waitSent(t *testing.T, s *holdingSession) {
+	t.Helper()
+	select {
+	case <-s.sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the prompt never reached the agent")
+	}
+}
+
+// A turn cut short (the agent process exits mid-turn, or the engine stops)
+// is reported with TurnAborted before its typing stop; a finished turn is not.
+func TestTurnAbortedBeforeTypingStop(t *testing.T) {
+	waitLog := func(t *testing.T, p *abortRecordingPlatform, n int) []string {
+		t.Helper()
+		waitUntil(t, "the turn to end", func() bool { return len(p.getLog()) >= n })
+		time.Sleep(100 * time.Millisecond)
+		return p.getLog()
+	}
+
+	t.Run("finished turn", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		e := newScriptedEngine(t, p)
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-done"})
+		if got := waitLog(t, p, 1); len(got) != 1 || got[0] != "stop:ctx-done" {
+			t.Errorf("want only the typing stop, got %v", got)
+		}
+	})
+
+	t.Run("agent exits mid-turn", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-exit"})
+		waitSent(t, s)
+		_ = s.Close()
+		if got := waitLog(t, p, 2); len(got) != 2 || got[0] != "abort:ctx-exit" || got[1] != "stop:ctx-exit" {
+			t.Errorf("want abort then stop, got %v", got)
+		}
+	})
+
+	t.Run("agent dies with an error", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-err"})
+		waitSent(t, s)
+		go s.die(true)
+		if got := waitLog(t, p, 2); len(got) != 2 || got[0] != "abort:ctx-err" || got[1] != "stop:ctx-err" {
+			t.Errorf("want abort then stop, got %v", got)
+		}
+	})
+
+	t.Run("turn error, agent alive", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-turnerr"})
+		waitSent(t, s)
+		s.events <- Event{Type: EventError, Error: errors.New("turn failed")}
+		if got := waitLog(t, p, 1); len(got) != 1 || got[0] != "stop:ctx-turnerr" {
+			t.Errorf("a per-turn error on a live agent ends the turn: want only the stop, got %v", got)
+		}
+	})
+
+	t.Run("send fails, agent dead", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		s := newHoldingSession()
+		s.sendErr = errors.New("broken pipe")
+		s.closed.Store(true)
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-pipe"})
+		if got := waitLog(t, p, 2); len(got) < 2 || got[0] != "abort:ctx-pipe" || got[1] != "stop:ctx-pipe" {
+			t.Errorf("want abort then stop, got %v", got)
+		}
+	})
+
+	t.Run("engine stops mid-turn", func(t *testing.T) {
+		p := &abortRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		e.ReceiveMessage(p, &Message{SessionKey: "test:u", Platform: "test", UserID: "u", Content: "hello", MessageID: "m1", ReplyCtx: "ctx-stop"})
+		waitSent(t, s)
+		_ = e.Stop()
+		if got := waitLog(t, p, 2); len(got) != 2 || got[0] != "abort:ctx-stop" || got[1] != "stop:ctx-stop" {
+			t.Errorf("want abort then stop, got %v", got)
+		}
+	})
+}

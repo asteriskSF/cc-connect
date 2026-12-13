@@ -356,6 +356,9 @@ level = "info" # debug, info, warn, error
 # [relay]
 # timeout_secs = 120        # Max relay wait in seconds; 0 = disabled (default: 120) / relay 最大等待秒数；0 = 禁用（默认 120）
 # visibility = "full"       # "full" (default), "summary", or "none" / 群内可见消息：完整、摘要或不显示
+# disabled = false          # true: switch the built-in relay off for agents — their system prompt has no relay
+#                           # section and `cc-connect relay` exits 2, pointing at the deployment's own `meet` and
+#                           # `relay` tools / 关闭内置 relay：系统提示不含 relay 部分，`cc-connect relay` 以状态 2 退出
 
 # =============================================================================
 # Auto-Compress (after each turn) / 自动压缩（每轮结束后）
@@ -962,6 +965,12 @@ mode = "default" # "default" | "acceptEdits" (edit) | "plan" | "auto" | "bypassP
 # 想在不丢弃默认提示的前提下补充指令时用它；可与 system_prompt 同时使用。
 # append_system_prompt = "Always respond in Chinese and prefer concise answers."
 #
+# Optional: suggested next prompts / 可选：建议的下一条提示
+# Starts claude with --prompt-suggestions (unless cmd already has it); platforms that can show a
+# suggestion (Matrix with prompt_suggestions) offer it after each turn.
+# 以 --prompt-suggestions 启动 claude；支持的平台会在每轮结束后显示建议。
+# prompt_suggestions = false
+#
 # Optional: specify a model / 可选：指定模型
 # model = "claude-sonnet-4-20250514"
 
@@ -1356,6 +1365,26 @@ app_secret = "your-feishu-app-secret"
 # share_session_in_channel = false        # share one agent session per room / 房间内所有用户共享会话
 # group_reply_all = false                 # respond to all room messages without @mention / 群聊无需 @ 也响应
 # proxy = ""                              # optional HTTP/SOCKS5 proxy / 可选代理
+#
+# One agent per bot account, one human operator (all off by default):
+# 每个 bot 账号一个 agent、一位操作者（默认全部关闭）：
+# require_member = "@you:example.org"     # act only in rooms this user joined or is invited to; their edits reach the agent,
+#                                         # others' edits and other bridges' m.notice never do; status lines are sent as m.notice
+#                                         # 只在该用户已加入或被邀请的房间响应
+# single_session = false                  # one conversation across all rooms; each message labelled [room | sender]
+#                                         # 所有房间共用一个会话，消息带 [房间 | 发送者] 标签
+# listen_all = false                      # also pass on unaddressed group messages, labelled; a NO_REPLY reply posts nothing
+#                                         # 也转发未 @ 的群消息（带标签）；回复 NO_REPLY 时不发送
+# agent_turn_limit = 0                    # with require_member: pause after N messages from others in a room until the operator writes
+#                                         # 其他人连续 N 条消息后暂停，直到操作者发言
+# relay_keys_dir = ""                     # <localpart>.pub ed25519 keys of bridges allowed to pass on the operator's signed words
+#                                         # 允许转述操作者签名消息的 bridge 公钥目录
+# fork_command = ""                       # program run for the operator's /fork <args> / 操作者 /fork 时运行的程序
+# prompt_suggestions = false              # post the agent's 💡 suggested next prompt; the operator's reaction sends it
+#                                         # (needs prompt_suggestions in the Claude Code agent options too) / 显示 💡 建议，回应即发送
+# A message whose turn was interrupted by a restart is dispatched again after the next start: the connector keeps a
+# small journal of event IDs (never text) in the data folder, matrix-inbox-<bot>.json.
+# 重启打断的消息会在下次启动后重新处理：数据目录中保存仅含事件 ID 的日志 matrix-inbox-<bot>.json。
 
 # Webex (Cisco) (uncomment to enable / 取消注释以启用)
 # 1. Create a bot at https://developer.webex.com/my-apps/new/bot

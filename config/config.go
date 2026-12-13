@@ -279,6 +279,10 @@ type RoleConfig struct {
 type RelayConfig struct {
 	TimeoutSecs *int   `toml:"timeout_secs"`         // max seconds to wait for relay response; 0 = disabled; default 120
 	Visibility  string `toml:"visibility,omitempty"` // "full" (default), "summary", or "none" for group visibility echoes
+	// Disabled switches the built-in relay off for agents: their system prompt
+	// has no relay section and `cc-connect relay` exits 2. For deployments
+	// that pass messages between agents with their own tools. Default false.
+	Disabled bool `toml:"disabled,omitempty"`
 }
 
 // SpeechConfig configures speech-to-text for voice messages.
