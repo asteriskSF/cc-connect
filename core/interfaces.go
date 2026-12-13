@@ -283,6 +283,20 @@ type TurnAbortNotifier interface {
 	TurnAborted(replyCtx any)
 }
 
+// MessageConsumedNotifier is an optional interface for platforms that keep a
+// message until its turn ends, e.g. to deliver it again after a restart. The
+// engine calls MessageConsumed, once, for a message it used or refused without
+// starting a turn and will never dispatch: a permission or question answer, a
+// message refused because the queue is full or because it is stale, and a
+// queued message dropped (stale, or with a notice to its sender). It is never
+// called for a message that starts a turn, nor for queued messages dropped
+// because the agent process exited or the engine is stopping: like an aborted
+// turn, those may be delivered again after a restart. The engine may hold internal locks
+// while calling it, so an implementation must not call back into the engine.
+type MessageConsumedNotifier interface {
+	MessageConsumed(replyCtx any)
+}
+
 // TypingIndicatorDone is an optional interface for platforms that can show a
 // "done" reaction after processing completes. The engine calls AddDoneReaction
 // when the agent finishes a multi-round turn in quiet mode, so the user gets

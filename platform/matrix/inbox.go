@@ -4,7 +4,9 @@ package matrix
 // turn ends (the engine calls the stop function StartTyping returned), so a
 // message whose turn a restart interrupted is dispatched again after the next
 // start instead of being lost. Delivery is at least once: a stop after the
-// reply was sent and before the turn ended answers the message twice.
+// reply was sent and before the turn ended answers the message twice. A
+// message the engine uses without a turn (a permission answer, a stale or
+// dropped message) leaves the journal when the engine reports it consumed.
 //
 // The journal holds room and event IDs only, never message text, in
 // <cc_data_dir>/matrix-inbox-<bot localpart>.json, so bridges sharing a data
@@ -227,6 +229,21 @@ func (p *Platform) takeAborted(evtID id.EventID) bool {
 	}
 	_, aborted := p.operatorRun.abortedTurns.LoadAndDelete(evtID)
 	return aborted
+}
+
+// MessageConsumed implements core.MessageConsumedNotifier: the engine used or
+// refused the message for rctx without a turn (a permission answer, a full
+// queue, a stale or dropped message) and will never dispatch it, so it leaves
+// the journal now instead of being dispatched again after a restart. While
+// the platform is stopping the entry is kept, as StartTyping's stop keeps it:
+// a drop during shutdown must not lose a message the restart would deliver.
+func (p *Platform) MessageConsumed(rctx any) {
+	if p.isStopping() {
+		return
+	}
+	if rc, ok := rctx.(replyContext); ok && rc.messageID != "" {
+		p.inboxDone(rc.messageID)
+	}
 }
 
 // inboxDone removes a message whose turn ended from the journal.

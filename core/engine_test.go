@@ -18688,3 +18688,324 @@ func TestTurnAbortedBeforeTypingStop(t *testing.T) {
 		}
 	})
 }
+
+// consumedRecordingPlatform records typing starts and MessageConsumed calls.
+type consumedRecordingPlatform struct {
+	stubPlatformEngine
+	logMu sync.Mutex
+	log   []string
+}
+
+func newConsumedRecordingPlatform() *consumedRecordingPlatform {
+	return &consumedRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+}
+
+func (p *consumedRecordingPlatform) record(s string) {
+	p.logMu.Lock()
+	p.log = append(p.log, s)
+	p.logMu.Unlock()
+}
+
+func (p *consumedRecordingPlatform) StartTyping(_ context.Context, replyCtx any) func() {
+	p.record(fmt.Sprintf("start:%v", replyCtx))
+	return func() { p.record(fmt.Sprintf("stop:%v", replyCtx)) }
+}
+
+func (p *consumedRecordingPlatform) MessageConsumed(replyCtx any) {
+	p.record(fmt.Sprintf("consumed:%v", replyCtx))
+}
+
+// count is how many times entry was recorded.
+func (p *consumedRecordingPlatform) count(entry string) int {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	n := 0
+	for _, s := range p.log {
+		if s == entry {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *consumedRecordingPlatform) consumedAny() []string {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	var out []string
+	for _, s := range p.log {
+		if strings.HasPrefix(s, "consumed:") {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// interactiveStateFor returns the interactive state of sessionKey, waiting
+// for the engine to create it.
+func interactiveStateFor(t *testing.T, e *Engine, sessionKey string) *interactiveState {
+	t.Helper()
+	var state *interactiveState
+	waitUntil(t, "the interactive state", func() bool {
+		e.interactiveMu.Lock()
+		defer e.interactiveMu.Unlock()
+		state = e.interactiveStates[e.interactiveKeyForSessionKeyLocked(sessionKey)]
+		return state != nil
+	})
+	return state
+}
+
+// A message the engine uses without starting a turn (a permission answer, a
+// queue-full refusal, a stale message, a queued message dropped) is reported
+// exactly once through MessageConsumedNotifier, so a platform that journals
+// messages for replay after a restart can drop it. A message that starts a
+// turn is never reported.
+func TestMessageConsumedWithoutTurnSignal(t *testing.T) {
+	const key = "test:u"
+	settle := func() { time.Sleep(150 * time.Millisecond) } // a late second call would show here
+	expectOnlyConsumed := func(t *testing.T, p *consumedRecordingPlatform, ctx string) {
+		t.Helper()
+		if n := p.count("consumed:" + ctx); n != 1 {
+			t.Errorf("%s: consumed reported %d times, want 1 (log %v)", ctx, n, p.consumedAny())
+		}
+		if n := p.count("start:" + ctx); n != 0 {
+			t.Errorf("%s: a turn was started for a consumed message", ctx)
+		}
+		if got := p.consumedAny(); len(got) != 1 {
+			t.Errorf("want only %s reported consumed, got %v", ctx, got)
+		}
+	}
+
+	t.Run("a: permission answer", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "write the file", MessageID: "m1", ReplyCtx: "ctx-turn"})
+		waitSent(t, s)
+		s.events <- Event{Type: EventPermissionRequest, RequestID: "req-1", ToolName: "write_file", ToolInput: "x", ToolInputRaw: map[string]any{"path": "x"}}
+		waitUntil(t, "the permission prompt", func() bool {
+			_, pending := e.lookupPending(e.interactiveKeyForSessionKey(key))
+			return pending != nil
+		})
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "allow", MessageID: "m2", ReplyCtx: "ctx-allow"})
+		waitUntil(t, "the answer reported consumed", func() bool { return p.count("consumed:ctx-allow") > 0 })
+		settle()
+		expectOnlyConsumed(t, p, "ctx-allow")
+	})
+
+	t.Run("a: answer to an agent's question", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		questions := []UserQuestion{
+			{Question: "Which file?", Options: []UserQuestionOption{{Label: "notes"}, {Label: "todo"}}},
+			{Question: "Overwrite?", Options: []UserQuestionOption{{Label: "yes"}, {Label: "no"}}},
+		}
+		e.interactiveMu.Lock()
+		e.interactiveStates[e.interactiveKeyForSessionKeyLocked(key)] = &interactiveState{platform: p, replyCtx: "ctx-turn",
+			pendingUserInput: &pendingUserInput{id: "q1", questions: questions, answers: make([]string, len(questions))}}
+		e.interactiveMu.Unlock()
+		// The first of two answers is used at once, without a turn.
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "1", MessageID: "m2", ReplyCtx: "ctx-answer"})
+		settle()
+		expectOnlyConsumed(t, p, "ctx-answer")
+	})
+
+	t.Run("b: queue full", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		e.maxQueuedMessages = 1
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "long task", MessageID: "m1", ReplyCtx: "ctx-turn"})
+		waitSent(t, s)
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "queued", MessageID: "m2", ReplyCtx: "ctx-queued"})
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "one too many", MessageID: "m3", ReplyCtx: "ctx-full"})
+		want := fmt.Sprintf(e.i18n.T(MsgQueueFull), 1)
+		if !strings.Contains(strings.Join(p.getSent(), "\n"), want) {
+			t.Fatalf("replies %q, want the queue-full reply", p.getSent())
+		}
+		settle()
+		expectOnlyConsumed(t, p, "ctx-full")
+	})
+
+	t.Run("c: stale before handle", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		e := newScriptedEngine(t, p)
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "newer", MessageID: "m2", ReplyCtx: "ctx-newer", UserMessageTimeMs: 2_000})
+		waitUntil(t, "the newer turn to end", func() bool { return p.count("stop:ctx-newer") == 1 })
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "older", MessageID: "m1", ReplyCtx: "ctx-older", UserMessageTimeMs: 1_000})
+		settle()
+		expectOnlyConsumed(t, p, "ctx-older")
+	})
+
+	t.Run("c: stale before queue", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.interactiveMu.Lock()
+		e.interactiveStates[key] = &interactiveState{platform: p, currentTurnUserMessageTimeMs: 2_000}
+		e.interactiveMu.Unlock()
+		msg := &Message{SessionKey: key, Platform: "test", MessageID: "m1", Content: "older", ReplyCtx: "ctx-older", UserMessageTimeMs: 1_000}
+		if !e.queueMessageForBusySession(p, msg, key) {
+			t.Fatal("a stale message must be handled (dropped)")
+		}
+		expectOnlyConsumed(t, p, "ctx-older")
+	})
+
+	t.Run("d: stale queued message dropped after a turn", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "current", MessageID: "m2", ReplyCtx: "ctx-turn", UserMessageTimeMs: 2_000})
+		waitSent(t, s)
+		state := interactiveStateFor(t, e, key)
+		state.mu.Lock()
+		state.pendingMessages = append(state.pendingMessages, queuedMessage{messageID: "m1", platform: p, replyCtx: "ctx-stale", content: "older", userMessageTimeMs: 1_000})
+		state.mu.Unlock()
+		s.events <- Event{Type: EventResult, Content: "done", Done: true}
+		waitUntil(t, "the turn to end", func() bool { return p.count("stop:ctx-turn") == 1 })
+		settle()
+		expectOnlyConsumed(t, p, "ctx-stale")
+	})
+
+	t.Run("d: stale queued message dropped while draining", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		session := e.sessions.GetOrCreateActive(key)
+		lockGen, ok := session.TryLock()
+		if !ok {
+			t.Fatal("could not lock session")
+		}
+		state := &interactiveState{platform: p, replyCtx: "ctx", busySession: session, lastCompletedUserMessageTimeMs: 2_000,
+			pendingMessages: []queuedMessage{{messageID: "m1", platform: p, replyCtx: "ctx-stale", content: "older", userMessageTimeMs: 1_000}}}
+		e.interactiveMu.Lock()
+		e.interactiveStates[key] = state
+		e.interactiveMu.Unlock()
+		if !e.drainPendingMessages(state, session, e.sessions, key, lockGen) {
+			t.Fatal("drainPendingMessages did not release the session lock")
+		}
+		expectOnlyConsumed(t, p, "ctx-stale")
+	})
+
+	t.Run("d: stale queued message dropped while draining, fresh one behind it", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		s := &scriptedSession{events: make(chan Event, 16)}
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		session := e.sessions.GetOrCreateActive(key)
+		lockGen, ok := session.TryLock()
+		if !ok {
+			t.Fatal("could not lock session")
+		}
+		state := &interactiveState{agentSession: s, platform: p, replyCtx: "ctx", busySession: session, lastCompletedUserMessageTimeMs: 2_000,
+			pendingMessages: []queuedMessage{
+				{messageID: "m1", platform: p, replyCtx: "ctx-stale", content: "older", userMessageTimeMs: 1_000},
+				{messageID: "m3", platform: p, replyCtx: "ctx-fresh", content: "newer", userMessageTimeMs: 3_000},
+			}}
+		e.interactiveMu.Lock()
+		e.interactiveStates[key] = state
+		e.interactiveMu.Unlock()
+		done := make(chan bool, 1)
+		go func() { done <- e.drainPendingMessages(state, session, e.sessions, key, lockGen) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("drainPendingMessages did not finish")
+		}
+		expectOnlyConsumed(t, p, "ctx-stale")
+		if p.count("consumed:ctx-fresh") != 0 {
+			t.Error("the fresh queued message was dispatched and must not be reported consumed")
+		}
+	})
+
+	t.Run("e: queue dropped by an agent exit or a shutdown is not reported", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+		queued := func(ctx string) *interactiveState {
+			return &interactiveState{platform: p, pendingMessages: []queuedMessage{{messageID: ctx, platform: p, replyCtx: ctx, content: "queued"}}}
+		}
+		e.notifyQueuedDroppedByAgentExit(queued("ctx-agent-exit"), "agent exited")
+		_ = e.Stop()
+		e.notifyDroppedQueuedMessages(queued("ctx-shutdown"), errors.New("session reset"))
+		if got := p.consumedAny(); len(got) != 0 {
+			t.Errorf("a queue dropped by an agent exit or a shutdown must stay deliverable, got %v", got)
+		}
+		if got := len(p.getSent()); got != 2 {
+			t.Errorf("each sender is still told, want 2 notices, got %d", got)
+		}
+	})
+
+	t.Run("e: queue dropped when the agent exits during compress is not reported", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		as := newHoldingSession()
+		state := &interactiveState{agentSession: as, platform: p,
+			pendingMessages: []queuedMessage{{messageID: "m2", platform: p, replyCtx: "ctx-queued", content: "queued"}}}
+		e.interactiveMu.Lock()
+		e.interactiveStates[key] = state
+		e.interactiveMu.Unlock()
+		session := e.sessions.GetOrCreateActive(key)
+		lockGen, _ := session.TryLock()
+		as.die(false) // the agent process exits mid-compress
+		unlocked := false
+		e.processCompressEvents(state, session, e.sessions, key, p, "ctx-compress", &unlocked, true, lockGen)
+		if got := p.consumedAny(); len(got) != 0 {
+			t.Errorf("a queue dropped by an agent exit must stay deliverable, got %v", got)
+		}
+		if !strings.Contains(strings.Join(p.getSent(), "\n"), "agent process exited during compress") {
+			t.Errorf("the queued sender must be told the agent exited, got %q", p.getSent())
+		}
+	})
+
+	t.Run("e: queued messages dropped with a notice", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		state := &interactiveState{platform: p, pendingMessages: []queuedMessage{
+			{messageID: "m1", platform: p, replyCtx: "ctx-q1", content: "one"},
+			{messageID: "m2", platform: p, replyCtx: "ctx-q2", content: "two"},
+		}}
+		e.notifyDroppedQueuedMessages(state, errors.New("session reset"))
+		for _, ctx := range []string{"ctx-q1", "ctx-q2"} {
+			if n := p.count("consumed:" + ctx); n != 1 {
+				t.Errorf("%s: consumed reported %d times, want 1", ctx, n)
+			}
+		}
+		if got := len(p.getSent()); got != 2 {
+			t.Errorf("want one notice per dropped message, got %d", got)
+		}
+	})
+
+	t.Run("e: queued message dropped on idle timeout", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		s := newHoldingSession()
+		e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+		e.eventIdleTimeout = 200 * time.Millisecond
+		t.Cleanup(func() { _ = e.Stop() })
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "hang", MessageID: "m1", ReplyCtx: "ctx-turn"})
+		waitSent(t, s)
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "queued", MessageID: "m2", ReplyCtx: "ctx-queued"})
+		waitUntil(t, "the queued message reported consumed", func() bool { return p.count("consumed:ctx-queued") > 0 })
+		settle()
+		expectOnlyConsumed(t, p, "ctx-queued")
+	})
+
+	t.Run("dispatched turns are never reported", func(t *testing.T) {
+		p := newConsumedRecordingPlatform()
+		e := newScriptedEngine(t, p)
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "slow task", MessageID: "m1", ReplyCtx: "ctx-direct"})
+		waitUntil(t, "the direct turn to start", func() bool { return p.count("start:ctx-direct") == 1 })
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "follow-up", MessageID: "m2", ReplyCtx: "ctx-queued"})
+		waitUntil(t, "the queued turn to end", func() bool { return p.count("stop:ctx-queued") == 1 })
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "u", Content: "fail now", MessageID: "m3", ReplyCtx: "ctx-error"})
+		waitUntil(t, "the error turn to end", func() bool { return p.count("stop:ctx-error") == 1 })
+		settle()
+		if got := p.consumedAny(); len(got) != 0 {
+			t.Errorf("a message that started a turn must not be reported consumed, got %v", got)
+		}
+	})
+}
