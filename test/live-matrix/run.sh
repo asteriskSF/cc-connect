@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Matrix live check (test-plan L1), run by itself. Opt-in and paid: each run
-# spends about 12 Claude turns on the plan of whoever runs it.
+# spends about 12 Claude turns on the plan of whoever runs it (up to 2 more when
+# step 5 needs follow-ups, and a few for the fork steps; never more than 25).
 #
 #   LIVE_MATRIX=1 LIVE_MATRIX_CONFIG=<private run config> test/live-matrix/run.sh
 #

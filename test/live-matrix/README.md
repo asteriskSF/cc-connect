@@ -5,7 +5,8 @@ screenshot report, so a person reviews one page instead of clicking through nine
 steps in Element.
 
 **It is opt-in and paid.** Each run spends about 12 Claude turns on the plan of
-whoever runs it. Without `LIVE_MATRIX=1`, `run.sh` prints `skipped: set LIVE_MATRIX=1`
+whoever runs it: up to 2 more when step 5 needs follow-ups, and a few for the fork
+steps; never more than 25. Without `LIVE_MATRIX=1`, `run.sh` prints `skipped: set LIVE_MATRIX=1`
 and exits 0 before building anything. `go test ./...` and CI never start it.
 
 ## Run it
@@ -52,7 +53,7 @@ first time, to fetch Element Web and Playwright's Chromium into user caches
 | 2 | The word recalled in a meeting room via `@name` | an agent reply in the meeting room containing the word |
 | 3 | `@room` | an agent reply in the meeting room after the `@room` message |
 | 4 | An edit | the agent's reply following the `m.replace` event |
-| 5 | React to a 💡 suggestion (if none follows step 4, the harness asks for one more turn), then react again | exactly one `m.notice` edited to "💬 you sent:", exactly one agent reply after the first reaction and none after the second |
+| 5 | React to a 💡 suggestion, then react again (if none follows step 4's turn, the harness sends up to two task-like follow-ups and waits after each; the report names how many turns it took) | exactly one `m.notice` edited to "💬 you sent:", exactly one agent reply after the first reaction and none after the second |
 | 6 | `/rename` | the bot's `m.room.member` displayname event with the new name |
 | 7 | `/fork` | an invitation from the new account and its reply containing the word; SKIPPED without `fork_command` |
 | 8 | Silence when another member is addressed | no message from the first bridge in the meeting room within 60 s; SKIPPED with step 7 |

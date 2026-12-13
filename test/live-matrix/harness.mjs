@@ -16,6 +16,7 @@ import * as el from './lib/element.mjs';
 import * as ev from './lib/events.mjs';
 import { Client, deactivate, login, loginStatus, register } from './lib/matrix.mjs';
 import { localpart, redactor } from './lib/redact.mjs';
+import { followUps, suggestionTurns } from './lib/followups.mjs';
 import { writeReport } from './lib/report.mjs';
 import * as ui from './lib/ui.mjs';
 
@@ -352,20 +353,28 @@ class Run {
       }
       return undefined;
     };
-    // Claude does not offer a suggestion after every turn: ask for one more
-    // turn once before giving up
+    // Claude does not offer a suggestion after every turn: if none has come,
+    // send up to two task-like follow-ups, each after the previous turn is
+    // over, waiting for a suggestion after each
     const notes = [];
+    let turn = 1;
     let found = await poll(find, 60_000);
-    if (!found) {
-      const nudge = await this.sendAndFind(this.meeting, `@${this.botName} say ok again`);
-      await this.replyAfter(this.meeting, nudge.event_id);
+    for (const text of followUps(this.botName, this.word)) {
+      if (found) break;
+      turn++;
+      await this.settle();
+      const sent = await this.sendAndFind(this.meeting, text);
+      const reply = await this.replyAfter(this.meeting, sent.event_id);
+      notes.push(`follow-up ${turn - 1}: ${sent.event_id}${reply ? '' : ` (no reply within ${REPLY_MS / 1000} s)`}`);
       found = await poll(find, 60_000);
-      notes.push(`no suggestion after step 4's turn; one more turn asked for (${nudge.event_id})`);
     }
+    // the follow-up's turn is over before the reaction starts a new one
+    if (found && turn > 1) await this.settle();
     if (!found) {
       return {
         verdict: 'FAIL',
-        assertion: 'a 💡 suggestion from the bridge to react to (none after two turns; prompt_suggestions on?)',
+        assertion: `a 💡 suggestion from the bridge to react to (${suggestionTurns(turn, false)}; prompt_suggestions on?)`,
+        notes,
         event: 'none',
         room: this.meeting,
       };
@@ -392,7 +401,8 @@ class Run {
       verdict: pass ? 'PASS' : 'FAIL',
       assertion:
         `exactly one m.notice edited to "💬 you sent:" (found ${edits.length}), exactly one agent reply after the first ` +
-        `reaction (found ${afterFirst.length}) and none after the second (found ${afterSecond.length}, ${SILENCE_MS / 1000} s)`,
+        `reaction (found ${afterFirst.length}) and none after the second (found ${afterSecond.length}, ${SILENCE_MS / 1000} s); ` +
+        `${suggestionTurns(turn, true)}`,
       event: `${describe(edits[0])}; reply ${describe(reply)}`,
       notes: [...notes, `suggestion ${describe(s)}`, `reactions ${r1.event_id} then ${r2.event_id}`],
       room,
