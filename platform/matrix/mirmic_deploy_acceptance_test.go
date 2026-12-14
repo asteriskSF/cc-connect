@@ -470,7 +470,7 @@ func TestAccDeployNoEnvelopeUnlessOperatorWords(t *testing.T) {
 	}
 }
 
-// The Go-signed fixture for pm-runtime's verifier (pm-roles Amendment 7, test_bridge_words.py):
+// A fixture for an external verifier of the operator-words envelope:
 // one operator message as the bridge dispatches it, and the public key. Written to
 // MIRMIC_FIXTURE_OUT when set, else to a temporary directory.
 func TestAccDeployWriteGuardFixture(t *testing.T) {
