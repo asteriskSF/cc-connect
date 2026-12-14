@@ -26,16 +26,22 @@ import (
 
 // --- catch-up after a stop ---
 
-// pushBatch queues one sync batch holding a message per body in room, from sender, sent at ts.
-func pushBatch(hs *fakeHS, room id.RoomID, sender id.UserID, ts time.Time, bodies ...string) []id.EventID {
+type timedBody struct {
+	ts   time.Time
+	body string
+}
+
+// pushTimed queues one sync batch holding a message per item in room, from sender, each sent at
+// its own time; limited marks the timeline as cut short by the server.
+func pushTimed(hs *fakeHS, room id.RoomID, sender id.UserID, limited bool, items ...timedBody) []id.EventID {
 	var evts []any
 	var ids []id.EventID
-	for i, body := range bodies {
-		eid := id.EventID(fmt.Sprintf("$old%d-%d", i, ts.UnixNano()))
+	for i, it := range items {
+		eid := id.EventID(fmt.Sprintf("$old%d-%d", i, it.ts.UnixNano()))
 		raw := map[string]any{
 			"type": "m.room.message", "room_id": string(room), "sender": string(sender),
-			"event_id": string(eid), "origin_server_ts": ts.UnixMilli() + int64(i),
-			"content": map[string]any{"msgtype": "m.text", "body": body},
+			"event_id": string(eid), "origin_server_ts": it.ts.UnixMilli(),
+			"content": map[string]any{"msgtype": "m.text", "body": it.body},
 		}
 		hs.mu.Lock()
 		hs.events[eid] = raw
@@ -44,9 +50,30 @@ func pushBatch(hs *fakeHS, room id.RoomID, sender id.UserID, ts time.Time, bodie
 		ids = append(ids, eid)
 	}
 	hs.syncs <- map[string]any{"rooms": map[string]any{"join": map[string]any{
-		string(room): map[string]any{"timeline": map[string]any{"events": evts}},
+		string(room): map[string]any{"timeline": map[string]any{"events": evts, "limited": limited}},
 	}}}
 	return ids
+}
+
+// pushBatch queues one sync batch holding a message per body in room, from sender, sent at ts
+// (one millisecond apart, in order).
+func pushBatch(hs *fakeHS, room id.RoomID, sender id.UserID, ts time.Time, bodies ...string) []id.EventID {
+	var items []timedBody
+	for i, b := range bodies {
+		items = append(items, timedBody{ts.Add(time.Duration(i) * time.Millisecond), b})
+	}
+	return pushTimed(hs, room, sender, false, items...)
+}
+
+// skipNotices lists the skipped-messages notices sent to room.
+func skipNotices(hs *fakeHS, room id.RoomID) []string {
+	var out []string
+	for _, b := range sentBodies(hs, room) {
+		if strings.HasPrefix(b, "m.notice: ") && strings.Contains(b, "skipped while I was offline") {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 // runThenStop starts a bridge on dataDir, lets it sync, and stops it, as a bridge that ran before.
@@ -131,14 +158,45 @@ func TestAccDeployCatchUpNewestTenAndNotice(t *testing.T) {
 	if len(got) != 10 || seen["m01"] || seen["m02"] || !seen["m03"] || !seen["m12"] {
 		t.Errorf("want exactly m03..m12 dispatched, got %v", contents(got))
 	}
-	notice := false
-	for _, b := range sentBodies(hs, roomDM) {
-		if strings.HasPrefix(b, "m.notice: ") && strings.Contains(b, "2 earlier messages were skipped while I was offline") {
-			notice = true
-		}
+	n := skipNotices(hs, roomDM)
+	if len(n) != 1 || !strings.Contains(n[0], "2 earlier messages were skipped while I was offline") {
+		t.Errorf("want exactly one notice saying 2 earlier messages were skipped, sent %v", sentBodies(hs, roomDM))
 	}
-	if !notice {
-		t.Errorf("want one notice saying 2 earlier messages were skipped, sent %v", sentBodies(hs, roomDM))
+}
+
+// T3: a timeline the server cut short (more than the filter's limit) gets the notice even when
+// what came back is 10 or fewer.
+func TestAccDeployCatchUpLimitedTimelineNotice(t *testing.T) {
+	hs := newFakeHS(t)
+	accRooms(hs)
+	dataDir := t.TempDir()
+	runThenStop(t, hs, dataDir)
+	now := time.Now()
+	pushTimed(hs, roomDM, accOperator, true,
+		timedBody{now.Add(-2 * time.Minute), "q1"}, timedBody{now.Add(-time.Minute), "q2"})
+
+	_, rec := startWith(t, hs, dataDir)
+	waitFor(rec, 2, 3*time.Second)
+	time.Sleep(300 * time.Millisecond)
+	if n := len(rec.all()); n != 2 {
+		t.Errorf("want both returned messages dispatched, got %v", contents(rec.all()))
+	}
+	if n := skipNotices(hs, roomDM); len(n) != 1 {
+		t.Errorf("want one skipped-messages notice for a limited timeline, sent %v", sentBodies(hs, roomDM))
+	}
+}
+
+// Regression guard: a bridge that is paused (machine asleep) gets messages sent during the pause,
+// since they are newer than its start.
+func TestAccDeploySleepDeliversMessagesSentDuringPause(t *testing.T) {
+	hs := newFakeHS(t)
+	accRooms(hs)
+	_, rec := startWith(t, hs, t.TempDir())
+	waitSyncs(hs, 1, 5*time.Second)
+	time.Sleep(3 * time.Second) // past IsOldMessage's 2 s grace: the message below is "during the pause"
+	pushTimed(hs, roomDM, accOperator, false, timedBody{time.Now().Add(-500 * time.Millisecond), "sent while asleep"})
+	if got := waitFor(rec, 1, 3*time.Second); len(got) != 1 {
+		t.Errorf("want the message sent during the pause dispatched, got %v", contents(got))
 	}
 }
 
@@ -148,8 +206,9 @@ func TestAccDeployCatchUpDropsOlderThanADay(t *testing.T) {
 	accRooms(hs)
 	dataDir := t.TempDir()
 	runThenStop(t, hs, dataDir)
-	pushBatch(hs, roomDM, accOperator, time.Now().Add(-25*time.Hour), "yesterday's question")
-	pushBatch(hs, roomDM, accOperator, time.Now().Add(-time.Minute), "today's question")
+	now := time.Now()
+	pushTimed(hs, roomDM, accOperator, false,
+		timedBody{now.Add(-25 * time.Hour), "yesterday's question"}, timedBody{now.Add(-time.Minute), "today's question"})
 
 	_, rec := startWith(t, hs, dataDir)
 	waitFor(rec, 1, 3*time.Second)
@@ -395,12 +454,49 @@ func TestAccDeployNoEnvelopeUnlessOperatorWords(t *testing.T) {
 	deliver(p, textEvent(roomDM, accOperator, "/status"))
 	deliver(p, textEvent(roomDM, accOperator, "/rename alphy"))
 	time.Sleep(200 * time.Millisecond)
-	for _, m := range rec.all() {
+	got := rec.all()
+	if len(got) != 4 {
+		t.Fatalf("want all four dispatched (agent message, relay, /status, rename note), got %v", contents(got))
+	}
+	status := false
+	for _, m := range got {
 		if strings.Contains(m.Content, "<mirmic-operator-words") {
 			t.Errorf("no envelope expected here, got %q", m.Content)
 		}
-		if strings.HasPrefix(m.Content, "/status") && m.Content != "/status" {
-			t.Errorf("the operator's command must reach the engine unchanged, got %q", m.Content)
-		}
+		status = status || m.Content == "/status"
+	}
+	if !status {
+		t.Errorf("want /status to reach the engine unchanged, got %v", contents(got))
+	}
+}
+
+// The Go-signed fixture for pm-runtime's verifier (pm-roles Amendment 7, test_bridge_words.py):
+// one operator message as the bridge dispatches it, and the public key. Written to
+// MIRMIC_FIXTURE_OUT when set, else to a temporary directory.
+func TestAccDeployWriteGuardFixture(t *testing.T) {
+	k := newSignKit(t)
+	_, p, rec := setup(t, signOpts(k))
+	deliver(p, textEvent(roomDM, accOperator, "merge PR 12"))
+	got := rec.all()
+	if len(got) != 1 {
+		t.Fatalf("want one message dispatched, got %d", len(got))
+	}
+	if _, ok := k.envelope(t, got[0].Content); !ok {
+		t.Fatalf("want a signed envelope to write as the fixture, got %q", got[0].Content)
+	}
+	out := os.Getenv("MIRMIC_FIXTURE_OUT")
+	if out == "" {
+		out = t.TempDir()
+	}
+	der, err := x509.MarshalPKIXPublicKey(k.pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _ := json.Marshal(map[string]any{"content": got[0].Content, "to": string(accSelf), "deployment": "testdeploy"})
+	if err := os.WriteFile(filepath.Join(out, "operator-words.jsonl"), append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(out, "operator-words.pub"), pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
