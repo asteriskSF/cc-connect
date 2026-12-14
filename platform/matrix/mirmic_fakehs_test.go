@@ -53,6 +53,7 @@ type fakeHS struct {
 	syncs    chan map[string]any
 	nextTxn  int
 	syncSeen int
+	sinces   []string // the since parameter of every /sync, in order
 }
 
 func newFakeHS(t *testing.T) *fakeHS {
@@ -122,6 +123,7 @@ func (hs *fakeHS) serve(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 1 && parts[0] == "sync":
 		hs.syncSeen++
 		n := hs.syncSeen
+		hs.sinces = append(hs.sinces, r.URL.Query().Get("since"))
 		hs.mu.Unlock()
 		var batch map[string]any
 		select {
