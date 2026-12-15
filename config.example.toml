@@ -487,6 +487,20 @@ level = "info" # debug, info, warn, error
 # cors_origins = ["http://localhost:3000"]  # Allowed CORS origins / 允许的 CORS 来源
 
 # =============================================================================
+# Agent socket / Agent 套接字
+# =============================================================================
+# A second local socket for agents that run as another Unix user: it offers only
+# POST /meet, /relay and /send, each naming the session to act for. Mode 0660, owned
+# by the group below; the admin socket stays 0600. Relays are signed by the platform
+# (Matrix: relay_sign_key), so agents hold no key or token.
+# 供以其他 Unix 用户运行的 agent 使用的第二个本地套接字：仅提供 /meet、/relay、/send。
+#
+# [agent_socket]
+# enabled = true
+# path = ""                              # default: <data_dir>/run/agent.sock / 默认路径
+# group = "agents"                       # group (name or ID) allowed to connect / 允许连接的用户组
+
+# =============================================================================
 # Hooks (Event Triggers / 事件钩子)
 # =============================================================================
 # Execute shell commands or send HTTP requests when lifecycle events occur.
@@ -1385,6 +1399,14 @@ app_secret = "your-feishu-app-secret"
 # A message whose turn was interrupted by a restart is dispatched again after the next start: the connector keeps a
 # small journal of event IDs (never text) in the data folder, matrix-inbox-<bot>.json.
 # 重启打断的消息会在下次启动后重新处理：数据目录中保存仅含事件 ID 的日志 matrix-inbox-<bot>.json。
+# The sync position is kept in the data folder too (matrix-sync-<bot>.json), so messages sent while the bridge was
+# stopped are answered after it starts: the newest 10 per room from the last 24 hours, with a notice for the rest.
+# 同步位置也保存在数据目录（matrix-sync-<bot>.json）：停机期间的消息在启动后回复（每个房间最近 24 小时内最新 10 条，其余发通知说明）。
+# operator_sign_key = ""                  # ed25519 private key (PKCS#8 PEM): sign each message require_member types, so an
+#                                         # external verifier can tell their words from anyone else's / 为操作者消息签名的私钥
+# deployment = ""                         # name carried in each signed envelope (set with operator_sign_key) / 签名信封中的部署名
+# relay_sign_key = ""                     # ed25519 private key (PKCS#8 PEM) signing relays sent through the agent socket
+#                                         # 通过 agent socket 转述时用于签名的私钥
 
 # Webex (Cisco) (uncomment to enable / 取消注释以启用)
 # 1. Create a bot at https://developer.webex.com/my-apps/new/bot

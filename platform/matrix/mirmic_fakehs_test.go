@@ -154,6 +154,27 @@ func (hs *fakeHS) serve(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 	case len(parts) == 2 && parts[0] == "join":
 		writeJSON(w, 200, map[string]any{"room_id": parts[1]})
+	case len(parts) == 1 && parts[0] == "joined_rooms":
+		var joined []string
+		for rid, room := range hs.rooms {
+			if room.members[accSelf] == "join" {
+				joined = append(joined, string(rid))
+			}
+		}
+		writeJSON(w, 200, map[string]any{"joined_rooms": joined})
+	case len(parts) == 1 && parts[0] == "createRoom":
+		var body struct {
+			Name   string      `json:"name"`
+			Invite []id.UserID `json:"invite"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rid := id.RoomID(fmt.Sprintf("!created%d:example.org", len(hs.rooms)+1))
+		members := map[id.UserID]string{accSelf: "join"}
+		for _, u := range body.Invite {
+			members[u] = inviteeMembership(u)
+		}
+		hs.rooms[rid] = &fakeRoom{name: body.Name, members: members}
+		writeJSON(w, 200, map[string]any{"room_id": rid})
 	default:
 		writeJSON(w, 200, map[string]any{})
 	}
@@ -194,6 +215,17 @@ func (hs *fakeHS) serveRoom(w http.ResponseWriter, r *http.Request, rid id.RoomI
 		hs.sent = append(hs.sent, sentEvent{Room: rid, Type: rest[1], Content: content})
 		hs.nextTxn++
 		writeJSON(w, 200, map[string]any{"event_id": fmt.Sprintf("$sent%d", hs.nextTxn)})
+	case "invite":
+		if room == nil {
+			notFound(w)
+			return
+		}
+		var body struct {
+			UserID id.UserID `json:"user_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		room.members[body.UserID] = inviteeMembership(body.UserID)
+		writeJSON(w, 200, map[string]any{})
 	case "event":
 		if len(rest) > 1 {
 			if e, ok := hs.events[id.EventID(rest[1])]; ok {
@@ -218,6 +250,15 @@ func (hs *fakeHS) serveRoom(w http.ResponseWriter, r *http.Request, rid id.RoomI
 	default:
 		writeJSON(w, 200, map[string]any{})
 	}
+}
+
+// inviteeMembership: an invited bot joins at once (its bridge auto-joins); the
+// operator stays invited until they accept.
+func inviteeMembership(u id.UserID) string {
+	if u == accOperator {
+		return "invite"
+	}
+	return "join"
 }
 
 // accPlatform builds a connector from opts, wired to hs and a recording handler, without starting sync.

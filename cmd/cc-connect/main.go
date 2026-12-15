@@ -1343,6 +1343,26 @@ func main() {
 		apiSrv.Start()
 	}
 
+	// Agent socket: meet, relay and send only, for agents running as another user.
+	var agentSock *core.AgentSocket
+	if cfg.AgentSocket.Enabled != nil && *cfg.AgentSocket.Enabled {
+		path := cfg.AgentSocket.Path
+		if path == "" {
+			path = filepath.Join(cfg.DataDir, "run", "agent.sock")
+		}
+		s, err := core.NewAgentSocket(path, cfg.AgentSocket.Group)
+		if err != nil {
+			slog.Error("agent socket unavailable", "error", err)
+		} else {
+			agentSock = s
+			agentSock.SetMaxAttachmentSize(resolveMaxAttachmentSize(cfg))
+			for i, e := range engines {
+				agentSock.RegisterEngine(cfg.Projects[i].Name, e)
+			}
+			agentSock.Start()
+		}
+	}
+
 	slog.Info("cc-connect is running", "projects", len(engines))
 
 	// After startup, check if we were restarted and queue the success
@@ -1384,6 +1404,9 @@ func main() {
 	}
 	if cronSched != nil {
 		cronSched.Stop()
+	}
+	if agentSock != nil {
+		agentSock.Stop()
 	}
 	if apiSrv != nil {
 		apiSrv.Stop()

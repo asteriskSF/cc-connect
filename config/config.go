@@ -111,6 +111,7 @@ type Config struct {
 	Webhook            WebhookConfig           `toml:"webhook"`
 	Bridge             BridgeConfig            `toml:"bridge"`
 	Management         ManagementConfig        `toml:"management"`
+	AgentSocket        AgentSocketConfig       `toml:"agent_socket"` // narrow socket for agents: meet, relay, send
 	Hooks              []HookConfig            `toml:"hooks"`
 	IdleTimeoutMins    *int                    `toml:"idle_timeout_mins,omitempty"`  // max minutes between consecutive agent events; 0 = no timeout; default 120
 	BusyTimeoutMins    *int                    `toml:"busy_timeout_mins,omitempty"`  // minutes a dead agent's session busy lock may be held before the next message breaks it; 0 = disable; default 2
@@ -187,6 +188,15 @@ type HookConfig struct {
 	URL     string `toml:"url,omitempty"`     // HTTP endpoint (type=http)
 	Timeout int    `toml:"timeout,omitempty"` // seconds; 0 = default
 	Async   *bool  `toml:"async,omitempty"`   // nil = true (async by default)
+}
+
+// AgentSocketConfig controls the agent socket: a local socket offering only
+// meet, relay and send, mode 0660 and owned by Group, for agents running as
+// another user. Off by default.
+type AgentSocketConfig struct {
+	Enabled *bool  `toml:"enabled"`         // default false
+	Path    string `toml:"path,omitempty"`  // default <data_dir>/run/agent.sock
+	Group   string `toml:"group,omitempty"` // group name or ID allowed to connect; empty keeps the process's group
 }
 
 // ManagementConfig controls the HTTP Management API for external tools.
