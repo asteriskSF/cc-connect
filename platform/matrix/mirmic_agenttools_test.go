@@ -258,3 +258,28 @@ func TestAddressedCommandGetsNoEnvelope(t *testing.T) {
 		}
 	}
 }
+
+// Regression: a room with the meeting's name and only allowed members now is
+// still not reused unless one of the bots created it and it is invite-only.
+func TestAgentMeetSkipsRoomNotItsOwn(t *testing.T) {
+	for name, room := range map[string]*fakeRoom{
+		"created by a stranger": {creator: accStranger, joinRule: "invite"},
+		"public":                {creator: accSelf, joinRule: "public"},
+	} {
+		hs := newFakeHS(t)
+		accRooms(hs)
+		trap := id.RoomID("!trap:example.org")
+		room.name = "meet: alpha + pm"
+		room.members = map[id.UserID]string{accSelf: "join", accOther: "join"}
+		hs.mu.Lock()
+		hs.rooms[trap] = room
+		hs.mu.Unlock()
+		p, _ := accPlatform(t, hs, map[string]any{"require_member": string(accOperator)})
+		if _, err := p.AgentMeet(context.Background(), nil, "pm", "private words"); err != nil {
+			t.Fatalf("%s: AgentMeet: %v", name, err)
+		}
+		if n := len(sentBodies(hs, trap)); n != 0 {
+			t.Errorf("%s: want nothing posted in that room, got %v", name, sentBodies(hs, trap))
+		}
+	}
+}

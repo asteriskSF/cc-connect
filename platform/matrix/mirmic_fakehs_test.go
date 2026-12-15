@@ -30,8 +30,10 @@ const (
 )
 
 type fakeRoom struct {
-	name    string
-	members map[id.UserID]string // user -> membership (join, invite, leave)
+	name     string
+	members  map[id.UserID]string // user -> membership (join, invite, leave)
+	creator  id.UserID            // sender of m.room.create; "" answers 404
+	joinRule string               // m.room.join_rules; "" answers 404
 }
 
 type sentEvent struct {
@@ -173,7 +175,7 @@ func (hs *fakeHS) serve(w http.ResponseWriter, r *http.Request) {
 		for _, u := range body.Invite {
 			members[u] = inviteeMembership(u)
 		}
-		hs.rooms[rid] = &fakeRoom{name: body.Name, members: members}
+		hs.rooms[rid] = &fakeRoom{name: body.Name, members: members, creator: accSelf, joinRule: "invite"}
 		writeJSON(w, 200, map[string]any{"room_id": rid})
 	default:
 		writeJSON(w, 200, map[string]any{})
@@ -240,6 +242,15 @@ func (hs *fakeHS) serveRoom(w http.ResponseWriter, r *http.Request, rid id.RoomI
 			_ = json.NewDecoder(r.Body).Decode(&content)
 			hs.state = append(hs.state, sentEvent{Room: rid, Type: rest[1], Content: content})
 			writeJSON(w, 200, map[string]any{"event_id": "$state"})
+			return
+		}
+		if len(rest) > 1 && rest[1] == "m.room.create" && room != nil && room.creator != "" {
+			writeJSON(w, 200, map[string]any{"type": "m.room.create", "state_key": "", "sender": string(room.creator),
+				"room_id": string(rid), "event_id": "$create-" + string(rid), "origin_server_ts": 1, "content": map[string]any{}})
+			return
+		}
+		if len(rest) > 1 && rest[1] == "m.room.join_rules" && room != nil && room.joinRule != "" {
+			writeJSON(w, 200, map[string]any{"join_rule": room.joinRule})
 			return
 		}
 		if len(rest) > 1 && rest[1] == "m.room.name" && room != nil && room.name != "" {

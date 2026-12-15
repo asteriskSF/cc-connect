@@ -114,7 +114,8 @@ func (p *Platform) withWords(visible, envelope string) string {
 // directWords is the envelope for an m.room.message the operator typed, or ""
 // when it gets none: another sender, an engine command, or a relay. The
 // signed text is the body without a reply's quoted fallback, so words the
-// operator quoted from someone else are never signed as theirs.
+// operator quoted from someone else are not signed as theirs (mautrix removes
+// the fallback of HTML replies with an mx-reply block; a plain-text quote stays).
 func (p *Platform) directWords(evt *event.Event, sender string, self id.UserID, content *event.MessageEventContent, editOf id.EventID) string {
 	if !p.signsWords() || !p.isOperator(sender) {
 		return ""

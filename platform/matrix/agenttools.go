@@ -146,6 +146,8 @@ func (p *Platform) fetchOperatorMessage(ctx context.Context, room id.RoomID, evt
 		content = content.NewContent
 	}
 	// A reply's quoted fallback is someone else's words, never the operator's.
+	// mautrix removes it only from HTML replies with an mx-reply block; a
+	// plain-text quote stays part of the text.
 	clean := *content
 	clean.RemoveReplyFallback()
 	text := strings.TrimSpace(clean.Body)
@@ -220,7 +222,8 @@ func (p *Platform) ensureMeeting(ctx context.Context, target string) (meeting, e
 		return meeting{}, fmt.Errorf("matrix: meet: list rooms: %w", err)
 	}
 	for _, r := range joined.JoinedRooms {
-		if p.roomLabel(ctx, r, false) == m.name && p.onlyMembers(ctx, r, self, targetID, operator) {
+		if p.roomLabel(ctx, r, false) == m.name && p.ownMeeting(ctx, r, self, targetID) &&
+			p.onlyMembers(ctx, r, self, targetID, operator) {
 			m.room = r
 			break
 		}
@@ -248,6 +251,26 @@ func (p *Platform) ensureMeeting(ctx context.Context, target string) (meeting, e
 		return meeting{}, err
 	}
 	return m, nil
+}
+
+// ownMeeting reports whether room was created by one of the two bots and only
+// admits invited members, so nobody else can have set it up or join it later.
+func (p *Platform) ownMeeting(ctx context.Context, room id.RoomID, self, target id.UserID) bool {
+	client := p.getClient()
+	if client == nil {
+		return false
+	}
+	create, err := client.FullStateEvent(ctx, room, event.StateCreate, "")
+	if err != nil || create == nil || (create.Sender != self && create.Sender != target) {
+		slog.Warn("matrix: meet: a room with the meeting's name was not created by either bot; not reusing it", "room", room)
+		return false
+	}
+	var rules event.JoinRulesEventContent
+	if err := client.StateEvent(ctx, room, event.StateJoinRules, "", &rules); err != nil || rules.JoinRule != event.JoinRuleInvite {
+		slog.Warn("matrix: meet: a room with the meeting's name is not invite-only; not reusing it", "room", room)
+		return false
+	}
+	return true
 }
 
 // onlyMembers reports whether everyone joined to or invited into room is one
