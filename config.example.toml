@@ -497,7 +497,7 @@ level = "info" # debug, info, warn, error
 #
 # [agent_socket]
 # enabled = true
-# path = ""                              # default: <data_dir>/run/agent.sock / 默认路径
+# path = ""                              # default: <data_dir>/run/agent.sock; the agents' group must be able to reach its folder / 默认路径
 # group = "agents"                       # group (name or ID) allowed to connect / 允许连接的用户组
 
 # =============================================================================

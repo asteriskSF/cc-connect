@@ -319,3 +319,29 @@ func TestAccDeployAdminSocketStays0600(t *testing.T) {
 		t.Errorf("the agent socket must be a separate socket")
 	}
 }
+
+// Regression: a body with data after its JSON object is refused, and a
+// socket another process is listening on is never replaced.
+func TestAgentSocketRefusesTrailingDataAndLiveSocket(t *testing.T) {
+	p, _ := newMessengerPlatform(t, "chat")
+	s := startAgentSocket(t, "", map[string]Platform{"alpha": p})
+	c := socketClient(s.SocketPath())
+	body := `{"project":"alpha","session_key":"alpha-session","message":"one"} {"message":"two"}`
+	resp, err := c.Post("http://agent/send", "application/json", bytes.NewReader([]byte(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("trailing data: want 400, got %d", resp.StatusCode)
+	}
+	if n := len(p.getSent()); n != 0 {
+		t.Errorf("a refused request must post nothing, got %d", n)
+	}
+	if _, err := NewAgentSocket(s.SocketPath(), ""); err == nil {
+		t.Errorf("want an error for a socket that is in use")
+	}
+	if code, out := agentPost(t, c, "/send", map[string]any{"project": "alpha", "session_key": "alpha-session", "message": "still here"}); code != http.StatusOK {
+		t.Errorf("the running socket must keep serving: %d %s", code, out)
+	}
+}

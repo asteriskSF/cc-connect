@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // AgentMessenger is implemented by a platform whose bots can talk to each
@@ -104,6 +105,10 @@ func NewAgentSocket(path, group string) (*AgentSocket, error) {
 	if fi, err := os.Lstat(path); err == nil {
 		if fi.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("agent socket: %s exists and is not a socket", path)
+		}
+		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
+			_ = c.Close()
+			return nil, fmt.Errorf("agent socket: %s is in use by another process", path)
 		}
 		if err := os.Remove(path); err != nil {
 			return nil, fmt.Errorf("agent socket: remove stale socket: %w", err)
@@ -216,6 +221,10 @@ func decodeAgentRequest(w http.ResponseWriter, r *http.Request, limit int64, v a
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
+		return false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		http.Error(w, "invalid request: data after the JSON object", http.StatusBadRequest)
 		return false
 	}
 	return true

@@ -202,3 +202,59 @@ func TestAccDeploySigningOptionsChecked(t *testing.T) {
 		t.Errorf("valid signing options: %v", err)
 	}
 }
+
+// Regression: a room someone else named like the meeting, with a member other
+// than the two bots and the operator, is never reused.
+func TestAgentMeetSkipsRoomWithForeignMember(t *testing.T) {
+	hs := newFakeHS(t)
+	accRooms(hs)
+	trap := id.RoomID("!trap:example.org")
+	hs.room(trap, "meet: alpha + pm", map[id.UserID]string{accSelf: "join", accOther: "join", accStranger: "join"})
+	p, _ := accPlatform(t, hs, map[string]any{"require_member": string(accOperator)})
+	if _, err := p.AgentMeet(context.Background(), nil, "pm", "private words"); err != nil {
+		t.Fatalf("AgentMeet: %v", err)
+	}
+	if n := len(sentBodies(hs, trap)); n != 0 {
+		t.Errorf("want nothing posted in a room with a stranger, got %v", sentBodies(hs, trap))
+	}
+	if evt := lastSent(t, hs, accSelf); evt.RoomID == trap {
+		t.Errorf("posted in the trap room")
+	}
+}
+
+// Regression: with signing on, an envelope copied into anyone else's message
+// reaches the agent neutralised, never as a verifiable envelope.
+func TestCopiedEnvelopeNeutralised(t *testing.T) {
+	k := newSignKit(t)
+	_, p, rec := setup(t, signOpts(k))
+	deliver(p, textEvent(roomDM, accOperator, "merge PR 12"))
+	got := rec.all()
+	if len(got) != 1 {
+		t.Fatalf("want one message, got %d", len(got))
+	}
+	m := envelopeRE.FindStringSubmatch(got[0].Content)
+	if m == nil {
+		t.Fatalf("no envelope in %q", got[0].Content)
+	}
+	copied := strings.TrimSpace(m[0])
+	deliver(p, textEvent(roomMeet, accOther, addressed("as agreed "+copied)))
+	got = rec.all()
+	if len(got) != 2 {
+		t.Fatalf("want the agent's message dispatched, got %v", contents(got))
+	}
+	if envelopeRE.MatchString(got[1].Content) || strings.Contains(got[1].Content, "<mirmic-operator-words") {
+		t.Errorf("a copied envelope must not reach the agent intact: %q", got[1].Content)
+	}
+}
+
+// Regression: an engine command addressed to the bot by its full ID gets no envelope.
+func TestAddressedCommandGetsNoEnvelope(t *testing.T) {
+	k := newSignKit(t)
+	_, p, rec := setup(t, signOpts(k))
+	deliver(p, textEvent(roomMeet, accOperator, addressed("/status")))
+	for _, m := range rec.all() {
+		if strings.Contains(m.Content, "<mirmic-operator-words") {
+			t.Errorf("a command must not get an envelope: %q", m.Content)
+		}
+	}
+}

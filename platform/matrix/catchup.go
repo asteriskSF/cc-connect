@@ -185,7 +185,7 @@ type roomSkips struct {
 // plan sorts the messages of the resumed response res: per joined room, the
 // newest catchUpMaxPerRoom from the last inboxMaxAge are delivered, the rest
 // skipped. It returns the rooms to tell about skipped messages.
-func (cu *catchUp) plan(res *mautrix.RespSync, self id.UserID, now time.Time) []roomSkips {
+func (cu *catchUp) plan(res *mautrix.RespSync, self id.UserID, operator string, now time.Time) []roomSkips {
 	cu.mu.Lock()
 	defer cu.mu.Unlock()
 	cu.deliver = map[id.EventID]bool{}
@@ -200,7 +200,7 @@ func (cu *catchUp) plan(res *mautrix.RespSync, self id.UserID, now time.Time) []
 			if evt == nil || evt.Sender == self {
 				continue
 			}
-			if evt.Type != event.EventMessage && evt.Type != event.EventEncrypted {
+			if !catchUpCandidate(evt, operator) {
 				continue
 			}
 			msgs = append(msgs, evt)
@@ -228,7 +228,7 @@ func (p *Platform) onResumedSync(ctx context.Context, cu *catchUp, res *mautrix.
 	if cu == nil || cu.token == "" || since != cu.token {
 		return
 	}
-	notices := cu.plan(res, p.getSelfUserID(), time.Now())
+	notices := cu.plan(res, p.getSelfUserID(), p.requireMember, time.Now())
 	if len(notices) == 0 {
 		return
 	}
@@ -259,4 +259,31 @@ func (p *Platform) skippedNotice(n roomSkips) string {
 // catchUpVerdictFor is the verdict for evtID in the connection's current plan.
 func (p *Platform) catchUpVerdictFor(ctx context.Context, evtID id.EventID) catchUpVerdict {
 	return p.catchUp.Load().verdict(ctx, evtID)
+}
+
+// catchUpCandidate reports whether a timeline event may count as a message to
+// answer: an m.room.message or an encrypted event (its content is not
+// readable yet). With an operator (require_member), the cheap filters of
+// handleMessageEvent apply first, so others' edits and other bridges' notices
+// neither take a place among the newest nor count as skipped.
+func catchUpCandidate(evt *event.Event, operator string) bool {
+	switch evt.Type {
+	case event.EventEncrypted:
+		return true
+	case event.EventMessage:
+	default:
+		return false
+	}
+	if operator == "" || evt.Sender.String() == operator {
+		return true
+	}
+	if msgtype, _ := evt.Content.Raw["msgtype"].(string); msgtype == string(event.MsgNotice) {
+		return false
+	}
+	if rel, _ := evt.Content.Raw["m.relates_to"].(map[string]any); rel != nil {
+		if t, _ := rel["rel_type"].(string); t == string(event.RelReplace) {
+			return false
+		}
+	}
+	return true
 }

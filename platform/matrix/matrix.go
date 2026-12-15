@@ -438,7 +438,7 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
-			Content: label + p.renderRelay(raw, senderStr, selfID, evt.ID), MessageID: evt.ID.String(),
+			Content: p.withWords(label+p.renderRelay(raw, senderStr, selfID, evt.ID), ""), MessageID: evt.ID.String(),
 			ChannelKey: channelKey, ReplyCtx: rctx,
 		})
 		return true
@@ -448,8 +448,8 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 	msgType := content.MsgType
 	switch msgType {
 	case event.MsgText, event.MsgNotice, event.MsgEmote:
-		text := withWords(label+stripBotMention(content.Body, selfID),
-			p.directWords(evt, senderStr, selfID, content.Body, editOf))
+		text := p.withWords(label+stripBotMention(content.Body, selfID),
+			p.directWords(evt, senderStr, selfID, content, editOf))
 		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
@@ -462,7 +462,7 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 			slog.Error("matrix: download image failed", "error", err)
 			return false
 		}
-		caption := label + stripBotMention(content.Body, selfID)
+		caption := p.withWords(label+stripBotMention(content.Body, selfID), "")
 		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
@@ -476,7 +476,7 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 			slog.Error("matrix: download file failed", "error", err)
 			return false
 		}
-		caption := label + stripBotMention(content.Body, selfID)
+		caption := p.withWords(label+stripBotMention(content.Body, selfID), "")
 		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,

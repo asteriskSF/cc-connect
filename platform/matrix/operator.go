@@ -652,7 +652,7 @@ func (p *Platform) handleReaction(ctx context.Context, evt *event.Event) {
 	p.dispatch(&core.Message{
 		SessionKey: p.buildSessionKey(room, evt.Sender), Platform: "matrix",
 		UserID: sender, UserName: displayName(evt.Sender),
-		Content: withWords(label+text, envelope), MessageID: evt.ID.String(),
+		Content: p.withWords(label+text, envelope), MessageID: evt.ID.String(),
 		ChannelKey: room.String(), ReplyCtx: replyContext{roomID: room, messageID: evt.ID},
 	})
 }

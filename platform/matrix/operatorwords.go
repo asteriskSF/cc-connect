@@ -94,31 +94,41 @@ func (p *Platform) wordsEnvelopeFor(w wordsEnvelope) string {
 	return fmt.Sprintf("\n<%s sig=%q>%s</%s>", operatorWordsTag, base64.StdEncoding.EncodeToString(sig), b, operatorWordsTag)
 }
 
-// withWords appends the envelope to visible, after neutralising any copy of
-// the tag in visible, so the signed envelope is the only one in the message.
-func withWords(visible, envelope string) string {
-	if envelope == "" {
-		return visible
+// neutraliseWords turns every copy of the envelope tag in s into inert text.
+func neutraliseWords(s string) string {
+	s = strings.ReplaceAll(s, "</"+operatorWordsTag, "&lt;/"+operatorWordsTag)
+	return strings.ReplaceAll(s, "<"+operatorWordsTag, "&lt;"+operatorWordsTag)
+}
+
+// withWords returns visible followed by envelope. While signing is on, any
+// copy of the tag in visible is neutralised first, whoever sent it, so a
+// signed envelope an agent copied into its own message never reaches another
+// agent intact: the bridge's own envelope is the only one in a message.
+func (p *Platform) withWords(visible, envelope string) string {
+	if p.signsWords() {
+		visible = neutraliseWords(visible)
 	}
-	visible = strings.ReplaceAll(visible, "</"+operatorWordsTag, "&lt;/"+operatorWordsTag)
-	visible = strings.ReplaceAll(visible, "<"+operatorWordsTag, "&lt;"+operatorWordsTag)
 	return visible + envelope
 }
 
 // directWords is the envelope for an m.room.message the operator typed, or ""
-// when it gets none: another sender, an engine command, or a relay.
-func (p *Platform) directWords(evt *event.Event, sender string, self id.UserID, body string, editOf id.EventID) string {
+// when it gets none: another sender, an engine command, or a relay. The
+// signed text is the body without a reply's quoted fallback, so words the
+// operator quoted from someone else are never signed as theirs.
+func (p *Platform) directWords(evt *event.Event, sender string, self id.UserID, content *event.MessageEventContent, editOf id.EventID) string {
 	if !p.signsWords() || !p.isOperator(sender) {
 		return ""
 	}
-	if strings.HasPrefix(strings.TrimSpace(body), "/") {
+	if strings.HasPrefix(stripBotMention(content.Body, self), "/") {
 		return ""
 	}
 	if _, relay := evt.Content.Raw[relayField]; relay {
 		return ""
 	}
+	signed := *content
+	signed.RemoveReplyFallback()
 	return p.wordsEnvelopeFor(wordsEnvelope{
 		Kind: wordsKindDirect, From: sender, To: self.String(), Room: evt.RoomID.String(),
-		Event: evt.ID.String(), TS: evt.Timestamp, EditOf: editOf.String(), Text: body,
+		Event: evt.ID.String(), TS: evt.Timestamp, EditOf: editOf.String(), Text: signed.Body,
 	})
 }

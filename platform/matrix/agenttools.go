@@ -145,7 +145,10 @@ func (p *Platform) fetchOperatorMessage(ctx context.Context, room id.RoomID, evt
 	if content.RelatesTo != nil && content.RelatesTo.Type == event.RelReplace && content.NewContent != nil {
 		content = content.NewContent
 	}
-	text := strings.TrimSpace(content.Body)
+	// A reply's quoted fallback is someone else's words, never the operator's.
+	clean := *content
+	clean.RemoveReplyFallback()
+	text := strings.TrimSpace(clean.Body)
 	if text == "" {
 		return nil, "", fmt.Errorf("matrix: relay refused: %s has no text", evtID)
 	}
@@ -217,7 +220,7 @@ func (p *Platform) ensureMeeting(ctx context.Context, target string) (meeting, e
 		return meeting{}, fmt.Errorf("matrix: meet: list rooms: %w", err)
 	}
 	for _, r := range joined.JoinedRooms {
-		if p.roomLabel(ctx, r, false) == m.name {
+		if p.roomLabel(ctx, r, false) == m.name && p.onlyMembers(ctx, r, self, targetID, operator) {
 			m.room = r
 			break
 		}
@@ -245,6 +248,46 @@ func (p *Platform) ensureMeeting(ctx context.Context, target string) (meeting, e
 		return meeting{}, err
 	}
 	return m, nil
+}
+
+// onlyMembers reports whether everyone joined to or invited into room is one
+// of allowed. A room anyone else can read is never reused as a meeting, even
+// with the right name: whoever can invite the bot can name a room.
+func (p *Platform) onlyMembers(ctx context.Context, room id.RoomID, allowed ...id.UserID) bool {
+	client := p.getClient()
+	if client == nil {
+		return false
+	}
+	resp, err := client.Members(ctx, room)
+	if err != nil {
+		slog.Warn("matrix: meet: members lookup failed; not reusing the room", "room", room, "error", err)
+		return false
+	}
+	for _, e := range resp.Chunk {
+		if e.StateKey == nil {
+			continue
+		}
+		if e.Content.Parsed == nil {
+			_ = e.Content.ParseRaw(e.Type)
+		}
+		switch e.Content.AsMember().Membership {
+		case event.MembershipJoin, event.MembershipInvite, event.MembershipKnock:
+		default:
+			continue
+		}
+		ok := false
+		for _, u := range allowed {
+			if id.UserID(*e.StateKey) == u {
+				ok = true
+			}
+		}
+		if !ok {
+			slog.Warn("matrix: meet: a room with the meeting's name has another member; not reusing it",
+				"room", room, "member", *e.StateKey)
+			return false
+		}
+	}
+	return true
 }
 
 // waitJoined waits until user has joined room: it must have, to see the first message.
