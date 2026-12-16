@@ -1,9 +1,7 @@
 package matrix
 
-// Acceptance tests for cc-conn-deploy (mirmic-system features/cc-conn-deploy/test-plan.md):
-// catch-up after a stop (design-catch-up.md) and signed operator words
-// (design-bridge-account.md). They drive the real connector against fakeHS and must fail on
-// mirmic/main until the feature is built, except those marked "regression guard".
+// Acceptance tests for the deploy behaviour: catch-up after a stop and signed operator words.
+// They drive the real connector against fakeHS.
 
 import (
 	"context"
@@ -148,9 +146,9 @@ func TestAccDeployCatchUpNewestTenAndNotice(t *testing.T) {
 	pushBatch(hs, roomDM, accOperator, time.Now().Add(-time.Hour), bodies...)
 
 	_, rec := startWith(t, hs, dataDir)
-	got := waitFor(rec, 10, 3*time.Second)
-	time.Sleep(300 * time.Millisecond)
-	got = rec.all()
+	waitFor(rec, 10, 3*time.Second)
+	time.Sleep(300 * time.Millisecond) // settle, so a delivery past the tenth would show
+	got := rec.all()
 	seen := map[string]bool{}
 	for _, m := range got {
 		seen[strings.TrimSpace(m.Content)] = true
