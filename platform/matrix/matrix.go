@@ -2,6 +2,7 @@ package matrix
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"io"
 	"log/slog"
@@ -62,6 +63,15 @@ type Platform struct {
 	replayOnce  sync.Once
 	ccDataDir   string
 	operatorRun *operatorState
+
+	// Catch-up after a stop (catchup.go).
+	syncStoreOnce sync.Once
+	syncStore     *fileSyncStore
+	catchUp       atomic.Pointer[catchUp]
+
+	// Signing keys (operatorwords.go, agenttools.go); nil when not configured.
+	wordsKey ed25519.PrivateKey
+	relayKey ed25519.PrivateKey
 }
 
 const (
@@ -116,6 +126,25 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 
 	ccDataDir, _ := opts["cc_data_dir"].(string)
+	operatorOpts := parseOperatorOptions(opts)
+	var wordsKey, relayKey ed25519.PrivateKey
+	if (operatorOpts.operatorSignKey == "") != (operatorOpts.deployment == "") {
+		return nil, fmt.Errorf("matrix: operator_sign_key and deployment must be set together")
+	}
+	if operatorOpts.operatorSignKey != "" {
+		k, err := loadPrivateKey(operatorOpts.operatorSignKey)
+		if err != nil {
+			return nil, fmt.Errorf("matrix: operator_sign_key: %w", err)
+		}
+		wordsKey = k
+	}
+	if operatorOpts.relaySignKey != "" {
+		k, err := loadPrivateKey(operatorOpts.relaySignKey)
+		if err != nil {
+			return nil, fmt.Errorf("matrix: relay_sign_key: %w", err)
+		}
+		relayKey = k
+	}
 
 	return &Platform{
 		homeserver:            homeserver,
@@ -124,7 +153,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		allowFrom:             allowFrom,
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSession,
-		operatorOptions:       parseOperatorOptions(opts),
+		operatorOptions:       operatorOpts,
 		autoJoin:              autoJoin,
 		proxyURL:              proxyURL,
 		autoVerify:            autoVerify,
@@ -133,6 +162,8 @@ func New(opts map[string]any) (core.Platform, error) {
 		dedup:                 core.MessageDedup{},
 		ccDataDir:             strings.TrimSpace(ccDataDir),
 		operatorRun:           newOperatorState(),
+		wordsKey:              wordsKey,
+		relayKey:              relayKey,
 	}, nil
 }
 
@@ -231,8 +262,21 @@ func (p *Platform) runConnection(ctx context.Context) error {
 	}
 	p.openInbox(selfUserID)
 
+	// The saved sync position (catch-up after a stop) is set before E2EE
+	// setup, which keeps a store that is not in memory, and again after it,
+	// since a failed setup falls back to an in-memory store.
+	syncStore := p.openSyncStore(selfUserID)
+	if syncStore != nil {
+		client.Store = syncStore
+	}
+
 	// Initialize E2EE crypto helper
 	p.initE2EE(ctx, client)
+	if syncStore != nil {
+		client.Store = syncStore
+	}
+	cu := &catchUp{token: syncStore.token()}
+	p.catchUp.Store(cu)
 
 	slog.Info("matrix: connected", "user_id", selfUserID)
 	p.emitReady(gen)
@@ -241,6 +285,10 @@ func (p *Platform) runConnection(ctx context.Context) error {
 	// Note: EventEncrypted is handled by cryptohelper which decrypts and
 	// re-dispatches as EventMessage, so we only need EventMessage here.
 	syncer := client.Syncer.(*mautrix.DefaultSyncer)
+	syncer.OnSync(func(_ context.Context, res *mautrix.RespSync, since string) bool {
+		p.onResumedSync(ctx, cu, res, since)
+		return true
+	})
 	syncer.OnEventType(event.EventMessage, func(ctx context.Context, evt *event.Event) {
 		p.handleMessage(ctx, evt)
 	})
@@ -295,11 +343,13 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 	// (e.g. another agent's streamed reply) are dropped. Another bridge's
 	// m.notice is a status line, never a message to answer.
 	edited := false
+	var editOf id.EventID
 	if p.requireMember != "" {
 		if content.RelatesTo != nil && content.RelatesTo.Type == event.RelReplace {
 			if !p.isOperator(senderStr) || content.NewContent == nil {
 				return false
 			}
+			editOf = content.RelatesTo.EventID
 			content = content.NewContent
 			edited = true
 		}
@@ -319,9 +369,20 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 		return false
 	}
 
+	// Catch-up after a stop: the first response after resuming delivers its
+	// newest messages despite their age and skips the rest.
+	verdict := catchUpNone
+	if !replay {
+		verdict = p.catchUpVerdictFor(ctx, evt.ID)
+	}
+	if verdict == catchUpSkip {
+		slog.Debug("matrix: skipping a message from the catch-up", "event_id", evt.ID)
+		return false
+	}
+
 	// Old message check
 	msgTime := time.UnixMilli(evt.Timestamp)
-	if !replay && core.IsOldMessage(msgTime) {
+	if !replay && verdict != catchUpDeliver && core.IsOldMessage(msgTime) {
 		slog.Debug("matrix: ignoring old message", "event_id", evt.ID, "time", msgTime)
 		return false
 	}
@@ -364,6 +425,9 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 		p.operatorRun.setLastDirect(roomID)
 	}
 	if p.isOperator(senderStr) {
+		p.operatorRun.noteOperatorEvent(evt.ID, roomID)
+	}
+	if p.isOperator(senderStr) {
 		if handled := p.runBridgeCommand(content.Body, rctx, sessionKey, channelKey); handled {
 			return false
 		}
@@ -374,7 +438,7 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
-			Content: label + p.renderRelay(raw, senderStr, selfID, evt.ID), MessageID: evt.ID.String(),
+			Content: p.withWords(label+p.renderRelay(raw, senderStr, selfID, evt.ID), ""), MessageID: evt.ID.String(),
 			ChannelKey: channelKey, ReplyCtx: rctx,
 		})
 		return true
@@ -384,7 +448,8 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 	msgType := content.MsgType
 	switch msgType {
 	case event.MsgText, event.MsgNotice, event.MsgEmote:
-		text := label + stripBotMention(content.Body, selfID)
+		text := p.withWords(label+stripBotMention(content.Body, selfID),
+			p.directWords(evt, senderStr, selfID, content, editOf))
 		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
@@ -397,7 +462,7 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 			slog.Error("matrix: download image failed", "error", err)
 			return false
 		}
-		caption := label + stripBotMention(content.Body, selfID)
+		caption := p.withWords(label+stripBotMention(content.Body, selfID), "")
 		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
@@ -411,7 +476,7 @@ func (p *Platform) handleMessageEvent(ctx context.Context, evt *event.Event, rep
 			slog.Error("matrix: download file failed", "error", err)
 			return false
 		}
-		caption := label + stripBotMention(content.Body, selfID)
+		caption := p.withWords(label+stripBotMention(content.Body, selfID), "")
 		p.journalAndDispatch(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,

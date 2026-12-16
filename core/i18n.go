@@ -479,6 +479,14 @@ const (
 	MsgRenameFailed         MsgKey = "rename_failed"
 	MsgRenameDone           MsgKey = "rename_done"
 	MsgSuggestionSent       MsgKey = "suggestion_sent"
+	// Catch-up after a stop: how many messages sent during an outage were
+	// not answered.
+	MsgCatchUpSkippedOne  MsgKey = "catch_up_skipped_one"
+	MsgCatchUpSkippedMany MsgKey = "catch_up_skipped_many"
+	MsgCatchUpSkippedSome MsgKey = "catch_up_skipped_some"
+	// An agent passing on the operator's message to another agent.
+	MsgAgentRelayBody MsgKey = "agent_relay_body"
+	MsgAgentRelayNote MsgKey = "agent_relay_note"
 
 	MsgCommandsTitle        MsgKey = "commands_title"
 	MsgCommandsEmpty        MsgKey = "commands_empty"
@@ -2962,6 +2970,41 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "你已傳送：%s",
 		LangJapanese:           "送信しました：%s",
 		LangSpanish:            "enviaste: %s",
+	},
+	MsgCatchUpSkippedOne: {
+		LangEnglish:            "1 earlier message was skipped while I was offline.",
+		LangChinese:            "我离线期间有 1 条较早的消息被跳过。",
+		LangTraditionalChinese: "我離線期間有 1 則較早的訊息被略過。",
+		LangJapanese:           "オフラインの間に届いた以前のメッセージ 1 件をスキップしました。",
+		LangSpanish:            "Se omitió 1 mensaje anterior mientras estaba desconectado.",
+	},
+	MsgCatchUpSkippedMany: {
+		LangEnglish:            "%d earlier messages were skipped while I was offline.",
+		LangChinese:            "我离线期间有 %d 条较早的消息被跳过。",
+		LangTraditionalChinese: "我離線期間有 %d 則較早的訊息被略過。",
+		LangJapanese:           "オフラインの間に届いた以前のメッセージ %d 件をスキップしました。",
+		LangSpanish:            "Se omitieron %d mensajes anteriores mientras estaba desconectado.",
+	},
+	MsgCatchUpSkippedSome: {
+		LangEnglish:            "Some earlier messages were skipped while I was offline.",
+		LangChinese:            "我离线期间有一些较早的消息被跳过。",
+		LangTraditionalChinese: "我離線期間有一些較早的訊息被略過。",
+		LangJapanese:           "オフラインの間に届いた以前のメッセージの一部をスキップしました。",
+		LangSpanish:            "Se omitieron algunos mensajes anteriores mientras estaba desconectado.",
+	},
+	MsgAgentRelayBody: {
+		LangEnglish:            "relay: %s wrote in %q at %s:\n%s",
+		LangChinese:            "转达：%[1]s 于 %[3]s 在 %[2]q 中写道：\n%[4]s",
+		LangTraditionalChinese: "轉達：%[1]s 於 %[3]s 在 %[2]q 中寫道：\n%[4]s",
+		LangJapanese:           "転送：%[1]s が %[3]s に %[2]q で書きました：\n%[4]s",
+		LangSpanish:            "reenvío: %s escribió en %q a las %s:\n%s",
+	},
+	MsgAgentRelayNote: {
+		LangEnglish:            "Note from %s: %s",
+		LangChinese:            "%s 的备注：%s",
+		LangTraditionalChinese: "%s 的備註：%s",
+		LangJapanese:           "%s からのメモ：%s",
+		LangSpanish:            "Nota de %s: %s",
 	},
 	MsgAskQuestionStale: {
 		LangEnglish:            "⚠️ That question was already answered or is no longer active, so this answer was not sent to the agent.",

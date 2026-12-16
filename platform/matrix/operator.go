@@ -37,6 +37,9 @@ type operatorOptions struct {
 	relayKeysDir      string // relay_keys_dir: <localpart>.pub ed25519 keys of bridges allowed to relay
 	forkCommand       string // fork_command: run for the operator's /fork
 	promptSuggestions bool   // prompt_suggestions: post the agent's 💡 suggestions; a reaction sends one
+	operatorSignKey   string // operator_sign_key: ed25519 private key (PKCS#8 PEM) signing the operator's words
+	deployment        string // deployment: name carried in each signed operator-words envelope
+	relaySignKey      string // relay_sign_key: ed25519 private key (PKCS#8 PEM) signing relays sent through the agent socket
 }
 
 func parseOperatorOptions(opts map[string]any) operatorOptions {
@@ -50,6 +53,12 @@ func parseOperatorOptions(opts map[string]any) operatorOptions {
 	o.relayKeysDir = strings.TrimSpace(relayKeysDir)
 	forkCommand, _ := opts["fork_command"].(string)
 	o.forkCommand = strings.TrimSpace(forkCommand)
+	signKey, _ := opts["operator_sign_key"].(string)
+	o.operatorSignKey = strings.TrimSpace(signKey)
+	deployment, _ := opts["deployment"].(string)
+	o.deployment = strings.TrimSpace(deployment)
+	relaySignKey, _ := opts["relay_sign_key"].(string)
+	o.relaySignKey = strings.TrimSpace(relaySignKey)
 	switch v := opts["agent_turn_limit"].(type) {
 	case int64:
 		o.agentTurnLimit = int(v)
@@ -74,6 +83,38 @@ type operatorState struct {
 	// abortedTurns holds the event IDs of turns the engine reported aborted
 	// whose typing stop has not run yet (durable inbox).
 	abortedTurns sync.Map // id.EventID -> struct{}
+	// recentOperator maps the operator's recent event IDs to their rooms, so
+	// a relay through the agent socket can name an event without its room.
+	recentOperator      map[id.EventID]id.RoomID
+	recentOperatorOrder []id.EventID
+}
+
+// recentOperatorMax bounds operatorState.recentOperator.
+const recentOperatorMax = 200
+
+// noteOperatorEvent remembers the room of one of the operator's events.
+func (s *operatorState) noteOperatorEvent(evtID id.EventID, room id.RoomID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recentOperator == nil {
+		s.recentOperator = map[id.EventID]id.RoomID{}
+	}
+	if _, ok := s.recentOperator[evtID]; ok {
+		return
+	}
+	s.recentOperator[evtID] = room
+	s.recentOperatorOrder = append(s.recentOperatorOrder, evtID)
+	if len(s.recentOperatorOrder) > recentOperatorMax {
+		delete(s.recentOperator, s.recentOperatorOrder[0])
+		s.recentOperatorOrder = s.recentOperatorOrder[1:]
+	}
+}
+
+// operatorEventRoom is the room of a recent operator event, or "".
+func (s *operatorState) operatorEventRoom(evtID id.EventID) id.RoomID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recentOperator[evtID]
 }
 
 func newOperatorState() *operatorState {
@@ -601,10 +642,17 @@ func (p *Platform) handleReaction(ctx context.Context, evt *event.Event) {
 	if p.singleSession {
 		label = sessionLabel(p.roomLabel(ctx, room, p.isDMRoom(ctx, room)), displayName(evt.Sender))
 	}
+	var envelope string
+	if p.isOperator(sender) {
+		envelope = p.wordsEnvelopeFor(wordsEnvelope{
+			Kind: wordsKindSuggestion, From: sender, To: p.getSelfUserID().String(), Room: room.String(),
+			Event: evt.ID.String(), TS: evt.Timestamp, Text: text,
+		})
+	}
 	p.dispatch(&core.Message{
 		SessionKey: p.buildSessionKey(room, evt.Sender), Platform: "matrix",
 		UserID: sender, UserName: displayName(evt.Sender),
-		Content: label + text, MessageID: evt.ID.String(),
+		Content: p.withWords(label+text, envelope), MessageID: evt.ID.String(),
 		ChannelKey: room.String(), ReplyCtx: replyContext{roomID: room, messageID: evt.ID},
 	})
 }
