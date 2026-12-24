@@ -979,6 +979,18 @@ mode = "default" # "default" | "acceptEdits" (edit) | "plan" | "auto" | "bypassP
 # 想在不丢弃默认提示的前提下补充指令时用它；可与 system_prompt 同时使用。
 # append_system_prompt = "Always respond in Chinese and prefer concise answers."
 #
+# Optional: folder for the system-prompt files / 可选：系统提示文件目录
+# cc-connect writes its system prompt to a file there and passes it via --append-system-prompt-file.
+# Default: <data_dir>/agent-prompts. With run_as_user and a private data_dir (0700), point this
+# at a folder the agent's user can reach; cc-connect sets the folder to 0755 and the files to 0644.
+# Use an absolute path whose parent already exists and is reachable by that user
+# (e.g. a systemd RuntimeDirectory=); only the folder itself is created and opened.
+# The files hold only the built-in prompt and append_system_prompt, no secrets.
+# 默认 <data_dir>/agent-prompts。使用 run_as_user 且 data_dir 为私有（0700）时，
+# 请指向 agent 用户可访问的目录；cc-connect 会将目录设为 0755、文件设为 0644。
+# 请使用绝对路径，且其上级目录已存在并可被该用户访问。
+# prompt_dir = "/run/<service>/agent-prompts"
+#
 # Optional: suggested next prompts / 可选：建议的下一条提示
 # Starts claude with --prompt-suggestions (unless cmd already has it); platforms that can show a
 # suggestion (Matrix with prompt_suggestions) offer it after each turn.
