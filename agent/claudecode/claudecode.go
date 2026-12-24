@@ -71,14 +71,16 @@ type Agent struct {
 	proxyLocalURL  string              // local URL of the proxy
 	platformPrompt string              // platform-specific formatting instructions
 
-	// ccDataDir is injected by the cc-connect host (see buildAgentOptions
-	// in cmd/cc-connect/main.go). It locates the global directory where
-	// we write the shared cc-connect system prompt file (issue #1376
-	// workaround for Windows 8192-byte cmdline limit). The file at
-	// <ccDataDir>/agent-prompts/cc-connect-system.md is written once per
-	// startup and shared across all sessions that don't need per-spawn
-	// customisation. Empty value falls back to os.TempDir.
-	ccDataDir string
+	// promptDir is the folder for the cc-connect system prompt files
+	// passed to claude with --append-system-prompt-file (issue #1376
+	// workaround for Windows 8192-byte cmdline limit). It is the
+	// prompt_dir option when set, else <cc_data_dir>/agent-prompts, where
+	// cc_data_dir is injected by the cc-connect host (see buildAgentOptions
+	// in cmd/cc-connect/main.go). prompt_dir lets a run_as_user agent read
+	// the files while data_dir stays private. The shared
+	// <promptDir>/cc-connect-system.md is written once per startup and
+	// shared across all sessions that don't need per-spawn customisation.
+	promptDir string
 
 	// spawnOpts controls OS-user isolation via run_as_user. Zero value
 	// means legacy spawn as the supervisor user. See core/runas.go.
@@ -163,6 +165,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	systemPrompt, _ := opts["system_prompt"].(string)
 	appendSystemPrompt, _ := opts["append_system_prompt"].(string)
 	ccDataDir, _ := opts["cc_data_dir"].(string)
+	promptDirOpt, _ := opts["prompt_dir"].(string)
+	promptDir := resolvePromptDir(ccDataDir, promptDirOpt)
 	// Issue #1655: pass the operator's configured cc-connect language into the
 	// agent so per-spawn prompts can be localized. Empty string (legacy callers)
 	// falls back to English via AgentSystemPromptForLang.
@@ -298,15 +302,15 @@ func New(opts map[string]any) (core.Agent, error) {
 	// the file exists on disk before the first spawn. claude reads it
 	// via --append-system-prompt-file; the lazy fallback in
 	// newClaudeSession still covers content drift (cc-connect upgrades)
-	// and the empty-ccDataDir corner case. Failure here is non-fatal —
+	// and a prompt folder removed since startup. Failure here is non-fatal —
 	// the next spawn will retry and surface the error then.
 	//
 	// Issue #1655: when the operator has set language="zh", the shared
 	// file content is the localized AgentSystemPromptForLang so the very
 	// first session (which uses the shared-file fast path) already sees
 	// the right language without waiting for the per-spawn merge.
-	if _, err := ensureSharedSystemPromptFile(ccDataDir, core.AgentSystemPromptForLang(lang)); err != nil {
-		slog.Warn("claudecode: failed to write shared system prompt file at startup; will retry on first spawn", "err", err, "cc_data_dir", ccDataDir)
+	if _, err := ensureSharedSystemPromptFile(promptDir, core.AgentSystemPromptForLang(lang)); err != nil {
+		slog.Warn("claudecode: failed to write shared system prompt file at startup; will retry on first spawn", "err", err, "prompt_dir", promptDir)
 	}
 
 	return &Agent{
@@ -330,7 +334,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		routerURL:           routerURL,
 		routerAPIKey:        routerAPIKey,
 		spawnOpts:           spawnOpts,
-		ccDataDir:           ccDataDir,
+		promptDir:           promptDir,
 
 		appendSystemPrompt: appendSystemPrompt,
 		lang:               lang,
@@ -608,7 +612,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	lang := a.lang
 	a.mu.Unlock()
 
-	return newClaudeSession(ctx, workDir, a.cmd, a.cliExtraArgs, a.cmdArgsFlag, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt, tools, disTools, pluginDirs, extraEnv, platformPrompt, a.spawnOpts, maxTok, ctxWin, a.ccDataDir, lang, a.promptSuggestions, toolResultMaxLen)
+	return newClaudeSession(ctx, workDir, a.cmd, a.cliExtraArgs, a.cmdArgsFlag, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt, tools, disTools, pluginDirs, extraEnv, platformPrompt, a.spawnOpts, maxTok, ctxWin, a.promptDir, lang, a.promptSuggestions, toolResultMaxLen)
 }
 
 func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
