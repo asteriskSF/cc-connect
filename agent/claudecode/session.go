@@ -160,14 +160,55 @@ type claudeSession struct {
 // know about (e.g. bypassPermissions downgraded to auto under root).
 func (cs *claudeSession) StartupWarning() string { return cs.startupWarning }
 
-// sharedSystemPromptRelPath is the location under ccDataDir where the
-// shared cc-connect system prompt file lives. Reused across every spawn
-// that doesn't need per-session customization (the 99% case).
-const sharedSystemPromptRelPath = "agent-prompts/cc-connect-system.md"
+// sharedSystemPromptName is the file name of the shared cc-connect system
+// prompt inside the prompt directory. Reused across every spawn that
+// doesn't need per-session customization (the 99% case).
+const sharedSystemPromptName = "cc-connect-system.md"
 
-// ensureSharedSystemPromptFile lazily writes <ccDataDir>/agent-prompts/
-// cc-connect-system.md with the cc-connect default AgentSystemPrompt
-// content, returning the path. The file is the workaround for the
+// resolvePromptDir returns the folder the prompt files are written to:
+// the prompt_dir option when set, else <ccDataDir>/agent-prompts. If
+// ccDataDir is empty too (unlikely in production, but possible in tests),
+// the folder lands in os.TempDir.
+func resolvePromptDir(ccDataDir, promptDir string) string {
+	if promptDir != "" {
+		return promptDir
+	}
+	base := ccDataDir
+	if base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "agent-prompts")
+}
+
+// ensurePromptDir creates the prompt folder and sets it to 0755. MkdirAll
+// obeys the process umask, so under UMask=0077 it would come out 0700 and
+// an agent spawned under run_as_user could not reach the 0644 files in it;
+// the explicit chmod keeps the folder open whatever the umask. The files
+// hold only cc-connect's built-in prompt and configured append text.
+// Only the folder itself is changed: its parents (for the default, the
+// private data_dir) keep their mode. A failed chmod, e.g. on a folder
+// owned by another user, is logged and not fatal; the write that follows
+// fails on its own if the folder really can't be written.
+func ensurePromptDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("claudecode: create prompt dir: %w", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("claudecode: stat prompt dir: %w", err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			slog.Warn("claudecode: could not set prompt dir to 0755; a run_as_user agent may not read its prompt", "dir", dir, "err", err)
+		}
+	}
+	return nil
+}
+
+// ensureSharedSystemPromptFile lazily writes <promptDir>/cc-connect-system.md
+// with the cc-connect default AgentSystemPrompt content, returning the
+// path. promptDir is resolved by resolvePromptDir; empty means the default
+// under os.TempDir. The file is the workaround for the
 // Windows 8192-byte command-line limit (issue #1376): cc-connect's
 // built-in prompt is ~9KB on its own, so passing it inline via
 // --append-system-prompt blows past the cap regardless of whether the
@@ -178,22 +219,17 @@ const sharedSystemPromptRelPath = "agent-prompts/cc-connect-system.md"
 // refresh the prompt automatically without per-spawn overhead. claude
 // only reads the file at startup and never writes it, so there is no
 // concurrent-write race even when multiple sessions spawn at once.
-//
-// If ccDataDir is empty (unlikely in production, but possible in tests),
-// the file lands in os.TempDir.
-func ensureSharedSystemPromptFile(ccDataDir, content string) (string, error) {
-	base := ccDataDir
-	if base == "" {
-		base = os.TempDir()
+func ensureSharedSystemPromptFile(promptDir, content string) (string, error) {
+	if promptDir == "" {
+		promptDir = resolvePromptDir("", "")
 	}
-	dir := filepath.Join(base, "agent-prompts")
-	path := filepath.Join(base, sharedSystemPromptRelPath)
+	path := filepath.Join(promptDir, sharedSystemPromptName)
 
+	if err := ensurePromptDir(promptDir); err != nil {
+		return "", err
+	}
 	if existing, err := os.ReadFile(path); err == nil && string(existing) == content {
 		return path, nil
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
 	}
 	if err := writeFileAtomic(path, []byte(content), 0o644); err != nil {
 		return "", err
@@ -202,20 +238,20 @@ func ensureSharedSystemPromptFile(ccDataDir, content string) (string, error) {
 }
 
 // writeTempAppendPromptFile writes the merged prompt content to a
-// per-spawn temp file under ccDataDir/agent-prompts/, returning the
+// per-spawn temp file under promptDir (see resolvePromptDir; empty means
+// the default under os.TempDir), returning the
 // path. Used only when the prompt has session-specific bits (platform
 // FormattingInstructions or user-configured append_system_prompt) that
 // the shared file cannot represent. A unique name from CreateTemp
 // avoids two concurrent customised sessions overwriting each other.
 //
 // The caller is responsible for removing the file on session Close.
-func writeTempAppendPromptFile(ccDataDir, content string) (string, error) {
-	base := ccDataDir
-	if base == "" {
-		base = os.TempDir()
+func writeTempAppendPromptFile(promptDir, content string) (string, error) {
+	dir := promptDir
+	if dir == "" {
+		dir = resolvePromptDir("", "")
 	}
-	dir := filepath.Join(base, "agent-prompts")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := ensurePromptDir(dir); err != nil {
 		return "", err
 	}
 	f, err := os.CreateTemp(dir, "cc-connect-system-*.md")
@@ -297,7 +333,7 @@ func buildAppendSystemPrompt(agentPrompt, platformPrompt, userAppend string) str
 	return strings.Join(parts, "\n")
 }
 
-func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs []string, cmdArgsFlag string, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt string, allowedTools, disallowedTools []string, pluginDirs []string, extraEnv []string, platformPrompt string, spawnOpts core.SpawnOptions, maxContextTokens int, ctxWindowTokens int, ccDataDir string, lang core.Language, promptSuggestions bool, toolResultMaxLen ...int) (*claudeSession, error) {
+func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs []string, cmdArgsFlag string, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt string, allowedTools, disallowedTools []string, pluginDirs []string, extraEnv []string, platformPrompt string, spawnOpts core.SpawnOptions, maxContextTokens int, ctxWindowTokens int, promptDir string, lang core.Language, promptSuggestions bool, toolResultMaxLen ...int) (*claudeSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	resultLimit := defaultToolResultMaxLen
 	if len(toolResultMaxLen) > 0 && toolResultMaxLen[0] > 0 {
@@ -384,7 +420,7 @@ func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs 
 	// the pre-PR buildAppendSystemPrompt(core.AgentSystemPrompt(), ...) call.
 	if appended := buildAppendSystemPrompt(core.AgentSystemPromptForLang(lang), platformPrompt, appendSystemPrompt); appended != "" {
 		if platformPrompt == "" && appendSystemPrompt == "" {
-			path, err := ensureSharedSystemPromptFile(ccDataDir, appended)
+			path, err := ensureSharedSystemPromptFile(promptDir, appended)
 			if err != nil {
 				cancel()
 				return nil, fmt.Errorf("claudeSession: ensure shared prompt file: %w", err)
@@ -392,7 +428,7 @@ func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs 
 			promptFilePath = path
 			promptFileIsShared = true
 		} else {
-			path, err := writeTempAppendPromptFile(ccDataDir, appended)
+			path, err := writeTempAppendPromptFile(promptDir, appended)
 			if err != nil {
 				cancel()
 				return nil, fmt.Errorf("claudeSession: write per-spawn prompt file: %w", err)

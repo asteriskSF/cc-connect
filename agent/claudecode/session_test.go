@@ -638,16 +638,15 @@ func TestBuildAppendSystemPrompt(t *testing.T) {
 
 // TestEnsureSharedSystemPromptFile_WritesOnceAndReuses covers the 99%
 // case for the #1376 workaround. The cc-connect default
-// AgentSystemPrompt is written once to <ccDataDir>/agent-prompts/
-// cc-connect-system.md and reused across spawns — no per-spawn write,
-// no cleanup. claude only reads the file, so reuse is safe under
-// concurrent spawns.
+// AgentSystemPrompt is written once to <promptDir>/cc-connect-system.md
+// and reused across spawns — no per-spawn write, no cleanup. claude
+// only reads the file, so reuse is safe under concurrent spawns.
 func TestEnsureSharedSystemPromptFile_WritesOnceAndReuses(t *testing.T) {
 	dir := t.TempDir()
 	content := "## cc-connect prompt\n" + makeFiller(10*1024)
 
 	// First call must create the file.
-	path1, err := ensureSharedSystemPromptFile(dir, content)
+	path1, err := ensureSharedSystemPromptFile(resolvePromptDir(dir, ""), content)
 	if err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
@@ -670,7 +669,7 @@ func TestEnsureSharedSystemPromptFile_WritesOnceAndReuses(t *testing.T) {
 	// (mtime stays the same). This is what gives the common case
 	// zero per-spawn overhead.
 	time.Sleep(20 * time.Millisecond)
-	path2, err := ensureSharedSystemPromptFile(dir, content)
+	path2, err := ensureSharedSystemPromptFile(resolvePromptDir(dir, ""), content)
 	if err != nil {
 		t.Fatalf("second ensure: %v", err)
 	}
@@ -692,10 +691,10 @@ func TestEnsureSharedSystemPromptFile_WritesOnceAndReuses(t *testing.T) {
 // releases, the shared file must be refreshed automatically.
 func TestEnsureSharedSystemPromptFile_RewritesOnContentChange(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := ensureSharedSystemPromptFile(dir, "v1"); err != nil {
+	if _, err := ensureSharedSystemPromptFile(resolvePromptDir(dir, ""), "v1"); err != nil {
 		t.Fatalf("ensure v1: %v", err)
 	}
-	path, err := ensureSharedSystemPromptFile(dir, "v2 — upgraded prompt")
+	path, err := ensureSharedSystemPromptFile(resolvePromptDir(dir, ""), "v2 — upgraded prompt")
 	if err != nil {
 		t.Fatalf("ensure v2: %v", err)
 	}
@@ -709,7 +708,7 @@ func TestEnsureSharedSystemPromptFile_RewritesOnContentChange(t *testing.T) {
 }
 
 // TestEnsureSharedSystemPromptFile_EmptyDirUsesTempDir guards the
-// degraded path where ccDataDir was not injected (e.g. older host
+// degraded path where neither prompt_dir nor ccDataDir was set (e.g. older host
 // code or test harnesses) — the shared file still lands somewhere
 // writable instead of failing the spawn.
 func TestEnsureSharedSystemPromptFile_EmptyDirUsesTempDir(t *testing.T) {
@@ -730,11 +729,11 @@ func TestEnsureSharedSystemPromptFile_EmptyDirUsesTempDir(t *testing.T) {
 func TestWriteTempAppendPromptFile_UniquePerCall(t *testing.T) {
 	// dir is auto-cleaned by t.TempDir(), so per-file Remove is unnecessary.
 	dir := t.TempDir()
-	a, err := writeTempAppendPromptFile(dir, "session A")
+	a, err := writeTempAppendPromptFile(resolvePromptDir(dir, ""), "session A")
 	if err != nil {
 		t.Fatalf("write A: %v", err)
 	}
-	b, err := writeTempAppendPromptFile(dir, "session B")
+	b, err := writeTempAppendPromptFile(resolvePromptDir(dir, ""), "session B")
 	if err != nil {
 		t.Fatalf("write B: %v", err)
 	}
@@ -767,7 +766,7 @@ func TestWriteTempAppendPromptFile_UniquePerCall(t *testing.T) {
 // file path passed via --append-system-prompt-file.
 func TestWriteTempAppendPromptFile_ReadableByOtherUser(t *testing.T) {
 	dir := t.TempDir()
-	path, err := writeTempAppendPromptFile(dir, "session X")
+	path, err := writeTempAppendPromptFile(resolvePromptDir(dir, ""), "session X")
 	if err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -1258,7 +1257,7 @@ func TestNewClaudeSession_NoReplayFlagKeepsProcessAlive(t *testing.T) {
 		spawnOpts,
 		0,     // maxContextTokens
 		0,     // ctxWindowTokens
-		"",    // ccDataDir (lets ensureSharedSystemPromptFile fall back to TempDir)
+		"",    // promptDir (lets ensureSharedSystemPromptFile fall back to TempDir)
 		"",    // lang
 		false, // promptSuggestions
 	)
