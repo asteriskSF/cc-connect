@@ -276,17 +276,19 @@ func (p *Platform) handleVerificationMAC(ctx context.Context, client *mautrix.Cl
 	slog.Info("matrix: verification complete", "txn_id", txnID)
 }
 
-// crossSigningSeedsPath returns the path where cross-signing seeds are persisted.
-func (p *Platform) crossSigningSeedsPath() (string, error) {
+// crossSigningSeedsPaths returns this bot's cross-signing seeds file and the
+// device-ID-only file an older release used, both in $HOME/.cc-connect.
+func (p *Platform) crossSigningSeedsPaths() (path, legacyPath string, err error) {
 	client := p.getClient()
-	if client == nil || client.DeviceID == "" {
-		return "", fmt.Errorf("matrix: device ID not available")
+	if client == nil || client.DeviceID == "" || client.UserID == "" {
+		return "", "", fmt.Errorf("matrix: user ID or device ID not available")
 	}
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("get home dir: %w", err)
+		return "", "", fmt.Errorf("get home dir: %w", err)
 	}
-	return filepath.Join(homeDir, ".cc-connect", fmt.Sprintf("matrix-cross-signing-%s.json", client.DeviceID)), nil
+	dir := filepath.Join(homeDir, ".cc-connect")
+	return crossSigningSeedsFile(dir, client.UserID, client.DeviceID), legacyCrossSigningSeedsFile(dir, client.DeviceID), nil
 }
 
 // setupCrossSigning bootstraps cross-signing for the bot's own device.
@@ -301,34 +303,47 @@ func (p *Platform) setupCrossSigning(ctx context.Context, ch *cryptohelper.Crypt
 		return
 	}
 
-	seedsPath, err := p.crossSigningSeedsPath()
+	seedsPath, legacyPath, err := p.crossSigningSeedsPaths()
 	if err != nil {
 		slog.Warn("matrix: cannot determine cross-signing seeds path", "error", err)
 		return
 	}
 
-	// Try to load previously saved seeds and verify they match the server.
-	if data, readErr := os.ReadFile(seedsPath); readErr == nil {
-		var seeds crypto.CrossSigningSeeds
-		if jsonErr := json.Unmarshal(data, &seeds); jsonErr == nil {
-			if importErr := mach.ImportCrossSigningKeys(seeds); importErr == nil {
-				slog.Info("matrix: loaded cross-signing keys from disk")
-				if signErr := p.crossSignOwnDeviceErr(ctx, mach); signErr == nil {
-					return
-				}
-				// Seeds don't match server keys — discard and regenerate.
-				slog.Warn("matrix: saved seeds don't match server, regenerating")
-				mach.CrossSigningKeys = nil
-				_ = os.Remove(seedsPath)
+	generated, err := setupCrossSigningSeeds(seedsPath, legacyPath, seedsOps{
+		// Import saved seeds and check they match the server by signing our device.
+		tryLoad: func(data []byte) error {
+			var seeds crypto.CrossSigningSeeds
+			if err := json.Unmarshal(data, &seeds); err != nil {
+				return fmt.Errorf("decode seeds: %w", err)
 			}
-		}
+			if err := mach.ImportCrossSigningKeys(seeds); err != nil {
+				mach.CrossSigningKeys = nil
+				return fmt.Errorf("import seeds: %w", err)
+			}
+			slog.Info("matrix: loaded cross-signing keys from disk")
+			if err := p.crossSignOwnDeviceErr(ctx, mach); err != nil {
+				mach.CrossSigningKeys = nil
+				return err
+			}
+			return nil
+		},
+		generate: func() ([]byte, error) { return p.generateCrossSigningSeeds(ctx, mach) },
+	})
+	if err != nil {
+		slog.Warn("matrix: failed to set up cross-signing keys", "error", err)
+		return
 	}
+	if generated {
+		p.crossSignOwnDevice(ctx, mach)
+	}
+}
 
-	// Generate new cross-signing keys.
+// generateCrossSigningSeeds makes new cross-signing keys, imports and
+// publishes them, and returns their seeds encoded for the seeds file.
+func (p *Platform) generateCrossSigningSeeds(ctx context.Context, mach *crypto.OlmMachine) ([]byte, error) {
 	keys, err := mach.GenerateCrossSigningKeys()
 	if err != nil {
-		slog.Warn("matrix: failed to generate cross-signing keys", "error", err)
-		return
+		return nil, fmt.Errorf("generate cross-signing keys: %w", err)
 	}
 	seeds := crypto.CrossSigningSeeds{
 		MasterKey:      keys.MasterKey.Seed(),
@@ -346,15 +361,11 @@ func (p *Platform) setupCrossSigning(ctx context.Context, ch *cryptohelper.Crypt
 	} else {
 		slog.Info("matrix: published cross-signing keys")
 	}
-
-	// Persist seeds for next restart.
-	if seedData, jsonErr := json.Marshal(seeds); jsonErr == nil {
-		if writeErr := os.WriteFile(seedsPath, seedData, 0o600); writeErr != nil {
-			slog.Warn("matrix: failed to save cross-signing seeds", "error", writeErr)
-		}
+	data, err := json.Marshal(seeds)
+	if err != nil {
+		return nil, fmt.Errorf("encode cross-signing seeds: %w", err)
 	}
-
-	p.crossSignOwnDevice(ctx, mach)
+	return data, nil
 }
 
 func (p *Platform) uiaCallback(uiResp *mautrix.RespUserInteractive) interface{} {
